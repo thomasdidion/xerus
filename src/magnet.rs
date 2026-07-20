@@ -79,9 +79,6 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
     if info_hash.is_empty() {
         return Err(anyhow!("magnet link missing info_hash"));
     }
-    if tiers.is_empty() {
-        return Err(anyhow!("magnet link missing tracker"));
-    }
 
     Ok(MagnetInfo {
         info_hash,
@@ -131,6 +128,9 @@ pub fn fetch_metadata_from_peers(
                 return;
             };
 
+            // Short timeout during metadata fetching, to fail fast and try the next peer
+            let _ = client.set_connection_timeout(5);
+
             if done.load(Ordering::Relaxed) {
                 return;
             }
@@ -170,6 +170,7 @@ pub fn fetch_metadata_from_peers(
             }
             match client.download_metadata() {
                 Ok(metadata) => {
+                    info!("[{}] metadata download successful", peer_addr);
                     // Signal success and send metadata
                     done.store(true, Ordering::Relaxed);
                     let _ = tx.send(metadata);

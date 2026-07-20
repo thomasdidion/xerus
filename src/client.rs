@@ -539,9 +539,10 @@ impl Client {
 
     /// Reads a metadata piece response from the peer (BEP 9).
     ///
-    /// Returns the piece index and data, or an error if rejected.
+    /// Returns `(piece_index, data, total_size)` on success,
+    /// or an error if the peer rejected or the protocol failed.
     /// Handles other messages (HAVE, CHOKE, etc.) that may arrive before the response.
-    pub fn read_metadata_piece(&mut self) -> Result<(u32, Vec<u8>)> {
+    pub fn read_metadata_piece(&mut self) -> Result<(u32, Vec<u8>, Option<u32>)> {
         const MAX_MESSAGES: u32 = 100;
 
         for _ in 0..MAX_MESSAGES {
@@ -598,7 +599,7 @@ impl Client {
                         meta.piece,
                         data.len()
                     );
-                    return Ok((meta.piece, data));
+                    return Ok((meta.piece, data, meta.total_size));
                 }
                 _ => {
                     // Ignore unexpected messages and keep waiting
@@ -663,27 +664,44 @@ impl Client {
     /// Downloads complete metadata from peer (BEP 9).
     ///
     /// Requests all metadata pieces and assembles them into the complete info dictionary.
+    /// When `peer_metadata_size` is 0 (not advertised in the extension handshake),
+    /// request piece 0 to discover the total size. Some peers serve metadata without
+    /// including the size in the extension handshake.
     pub fn download_metadata(&mut self) -> Result<Vec<u8>> {
+        // Piece 0 when it was fetched to learn the size, so it is not asked twice
+        let mut probed: Option<Vec<u8>> = None;
+
         if self.peer_metadata_size == 0 {
-            return Err(anyhow!("peer has no metadata"));
-        }
-        if self.peer_metadata_size > MAX_METADATA_SIZE {
-            return Err(anyhow!(
-                "metadata too large ({} bytes)",
-                self.peer_metadata_size
-            ));
-        }
-
-        let num_pieces = self.peer_metadata_size.div_ceil(METADATA_PIECE_SIZE);
-        let mut metadata = vec![0u8; self.peer_metadata_size as usize];
-
-        for piece in 0..num_pieces {
-            self.request_metadata_piece(piece)?;
-            let (received_piece, data) = self.read_metadata_piece()?;
-
-            if received_piece != piece {
+            // Probe: request piece 0 to discover the total size
+            self.request_metadata_piece(0)?;
+            let (received_piece, data, total_size) = self.read_metadata_piece()?;
+            if received_piece != 0 {
                 return Err(anyhow!("received wrong metadata piece"));
             }
+            self.peer_metadata_size = total_size.unwrap_or(data.len() as u32);
+            probed = Some(data);
+        }
+
+        let size = self.peer_metadata_size;
+        if size == 0 || size > MAX_METADATA_SIZE {
+            return Err(anyhow!("invalid metadata size from peer: {} bytes", size));
+        }
+
+        let num_pieces = size.div_ceil(METADATA_PIECE_SIZE);
+        let mut metadata = vec![0u8; size as usize];
+
+        for piece in 0..num_pieces {
+            let data = match probed.take() {
+                Some(data) => data,
+                None => {
+                    self.request_metadata_piece(piece)?;
+                    let (received_piece, data, _) = self.read_metadata_piece()?;
+                    if received_piece != piece {
+                        return Err(anyhow!("received wrong metadata piece"));
+                    }
+                    data
+                }
+            };
 
             let offset = (piece * METADATA_PIECE_SIZE) as usize;
             let end = std::cmp::min(offset + data.len(), metadata.len());

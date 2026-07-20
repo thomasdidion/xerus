@@ -27,6 +27,8 @@
 //! - **Channels**: Crossbeam channels for work distribution and result collection
 //! - **Progress bar**: Indicatif progress bar for user feedback
 
+use crate::dht;
+use crate::dht::Dht;
 use crate::magnet;
 use crate::peer::*;
 use crate::piece::*;
@@ -256,17 +258,46 @@ impl Torrent {
             }
         } else if !bencode.announce.is_empty() {
             self.tiers = vec![vec![bencode.announce]];
-        } else {
-            return Err(anyhow!("torrent has no announce or announce-list"));
         }
+        // Fall back to DHT when no trackers are present
         self.info_hash = bencode.info.hash()?;
         self.pieces_hashes = bencode.info.split_pieces_hashes()?;
         self.piece_length = bencode.info.piece_length;
         self.length = bencode.info.total_length()?;
         self.name = bencode.info.name.to_owned();
         self.files = bencode.info.file_list();
-        self.peers =
-            tracker::request_peers(&self.tiers, &self.info_hash, &peer_id, PORT, self.length)?;
+
+        // Start DHT bootstrap in background before the blocking tracker query
+        let dht = Dht::new().ok();
+
+        // Query trackers (may fail or be skipped if no trackers exist)
+        let tracker_peers =
+            tracker::request_peers(&self.tiers, &self.info_hash, &peer_id, PORT, self.length)
+                .unwrap_or_default();
+
+        // Supplement with DHT (essential when no trackers present)
+        println!("Searching for peers via DHT...");
+        let mut all_peers = dht::merge_dht_peers(tracker_peers, &dht, &self.info_hash);
+
+        // DHT can be slow; retry discovery a few times
+        for attempt in 0..3 {
+            if !all_peers.is_empty() {
+                break;
+            }
+            warn!(
+                "No DHT peers yet, retrying discovery (attempt {})...",
+                attempt + 1
+            );
+            all_peers = dht::merge_dht_peers(vec![], &dht, &self.info_hash);
+        }
+
+        if all_peers.is_empty() {
+            return Err(anyhow!("no peers found from trackers or DHT"));
+        }
+        for (i, peer) in all_peers.iter_mut().enumerate() {
+            peer.id = i as u32;
+        }
+        self.peers = all_peers;
         self.peer_id = peer_id;
 
         Ok(())
@@ -287,13 +318,62 @@ impl Torrent {
 
         let peer_id = Self::generate_peer_id();
 
-        // Get peers from tracker
-        self.peers =
-            tracker::request_peers(&self.tiers, &self.info_hash, &peer_id, PORT, self.length)?;
+        // Start DHT bootstrap before the blocking tracker query
+        let dht = Dht::new().ok();
+
+        // Query trackers (may fail for magnet links with no working trackers)
+        let tracker_peers =
+            tracker::request_peers(&self.tiers, &self.info_hash, &peer_id, PORT, self.length)
+                .unwrap_or_default();
+
+        // DHT is especially important for magnet links
+        println!("Searching for peers via DHT...");
+        let mut all_peers = dht::merge_dht_peers(tracker_peers, &dht, &self.info_hash);
+
+        // DHT can be slow, retry peer discovery a few times
+        for attempt in 0..3 {
+            if !all_peers.is_empty() {
+                break;
+            }
+            warn!(
+                "No DHT peers yet, retrying discovery (attempt {})...",
+                attempt + 1
+            );
+            all_peers = dht::merge_dht_peers(vec![], &dht, &self.info_hash);
+        }
+
+        if all_peers.is_empty() {
+            return Err(anyhow!("no peers found from trackers or DHT"));
+        }
+        for (i, peer) in all_peers.iter_mut().enumerate() {
+            peer.id = i as u32;
+        }
+        self.peers = all_peers;
         self.peer_id = peer_id.clone();
 
-        // Fetch metadata from peers
-        let metadata = magnet::fetch_metadata_from_peers(&self.peers, &peer_id, &self.info_hash)?;
+        // Fetch metadata from peers, with DHT retries if peers are unreachable
+        let mut metadata =
+            magnet::fetch_metadata_from_peers(&self.peers, &peer_id, &self.info_hash);
+        let mut retries = 0;
+        while metadata.is_err() && retries < 3 {
+            warn!(
+                "Metadata fetch failed, retrying with fresh DHT peers (attempt {})...",
+                retries + 1
+            );
+            let fresh_peers = dht::merge_dht_peers(vec![], &dht, &self.info_hash);
+            if fresh_peers.is_empty() {
+                break;
+            }
+            let offset = self.peers.len();
+            self.peers.extend(fresh_peers);
+            for i in offset..self.peers.len() {
+                self.peers[i].id = i as u32;
+            }
+            metadata = magnet::fetch_metadata_from_peers(&self.peers, &peer_id, &self.info_hash);
+            retries += 1;
+        }
+
+        let metadata = metadata?;
 
         // Parse and verify metadata
         let info: BencodeInfo = de::from_bytes(&metadata)?;

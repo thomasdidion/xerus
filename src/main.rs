@@ -31,6 +31,7 @@
 extern crate log;
 
 mod client;
+mod dht;
 mod handshake;
 mod magnet;
 mod message;
