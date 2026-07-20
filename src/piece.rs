@@ -21,6 +21,11 @@
 //! - Number of block requests sent
 //! - Total bytes requested vs downloaded
 //! - Piece data buffer for assembly
+//!
+//! DownloadState holds what the download loop and every worker share: the
+//! endgame flag, the received-bytes counter and which pieces are done.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Tracks the download progress and state of a single piece.
 ///
@@ -42,6 +47,9 @@ pub struct PieceWork {
     pub requested: u32,
     /// Total bytes successfully downloaded and stored
     pub downloaded: u32,
+    /// Number of times this piece was re-enqueued during the endgame due to
+    /// missing from peer bitfield
+    pub bounces: u32,
 }
 
 /// Represents a completed piece that has been fully downloaded.
@@ -82,6 +90,51 @@ impl PieceWork {
             requests: 0,
             requested: 0,
             downloaded: 0,
+            bounces: 0,
+        }
+    }
+}
+
+/// Download progress shared between the download loop and its workers.
+pub struct DownloadState {
+    /// Set once few pieces remain, so workers attempt pieces a peer's stale
+    /// bitfield does not advertise
+    pub endgame: AtomicBool,
+    /// Block bytes received across all workers, read by the download loop to
+    /// tell a slow swarm from a dead one
+    pub received_bytes: AtomicU64,
+    /// Set once the download loop returns, done or failed: the work queue is
+    /// never closed, so this is what tells workers to hang up and exit
+    pub finished: AtomicBool,
+    /// Pieces verified and stored, indexed by piece number
+    completed: Box<[AtomicBool]>,
+}
+
+impl DownloadState {
+    /// State for a download of `nb_pieces` pieces, none of them completed.
+    pub fn new(nb_pieces: usize) -> Self {
+        DownloadState {
+            endgame: AtomicBool::new(false),
+            received_bytes: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
+            completed: (0..nb_pieces).map(|_| AtomicBool::new(false)).collect(),
+        }
+    }
+
+    /// Whether piece `index` is already verified and stored.
+    pub fn is_completed(&self, index: u32) -> bool {
+        self.completed
+            .get(index as usize)
+            .is_some_and(|done| done.load(Ordering::Relaxed))
+    }
+
+    /// Mark piece `index` as verified and stored.
+    ///
+    /// Only the download loop marks pieces, so a duplicate is caught by
+    /// `is_completed` before it gets here.
+    pub fn mark_completed(&self, index: u32) {
+        if let Some(done) = self.completed.get(index as usize) {
+            done.store(true, Ordering::Relaxed);
         }
     }
 }

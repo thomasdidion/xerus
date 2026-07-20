@@ -48,10 +48,22 @@ use serde_bytes::ByteBuf;
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 // Default port for BitTorrent client connections
 const PORT: u16 = 6881;
+// Pieces remaining when the endgame starts
+const ENDGAME_PIECES: usize = 5;
+// Window the download loop waits on the piece channel before checking progress
+const STALL_WINDOW: Duration = Duration::from_secs(60);
+// Consecutive empty 60s windows tolerated before aborting a download
+const MAX_CONSECUTIVE_STALLS: u32 = 3;
+// Consecutive 60s windows with no completed piece before a download is given up
+// on: data can keep trickling in from attempts that never finish
+const MAX_PIECE_STALLS: u32 = 10;
 // Size of SHA-1 hash in bytes
 const SHA1_HASH_SIZE: usize = 20;
 
@@ -88,6 +100,16 @@ pub struct Torrent {
     peers: Vec<Peer>,
     /// File list for multi-file torrents (empty for single-file)
     files: Vec<FileInfo>,
+}
+
+/// Tells the workers to stop when dropped, so they exit whichever way the
+/// download loop returns.
+struct StopWorkers<'state>(&'state DownloadState);
+
+impl Drop for StopWorkers<'_> {
+    fn drop(&mut self) {
+        self.0.finished.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Single file entry in multi-file torrent.
@@ -401,6 +423,11 @@ impl Torrent {
             self.pieces_hashes.len(),
         );
 
+        // Shared with every worker: endgame flag, received bytes, completed pieces
+        let state = Arc::new(DownloadState::new(self.pieces_hashes.len()));
+        // However this function returns, the workers hang up and exit
+        let _stop_workers = StopWorkers(&state);
+
         // Create work pieces channel
         let work_chan: (Sender<PieceWork>, Receiver<PieceWork>) = unbounded();
 
@@ -421,7 +448,8 @@ impl Torrent {
             }
         }
 
-        // Init workers
+        // Init workers. They are not joined on return: one may sit in a socket
+        // timeout for a while, and the finished flag already sends each home
         for peer in &self.peers {
             let worker = Worker::new(
                 peer.clone(),
@@ -429,6 +457,7 @@ impl Torrent {
                 self.info_hash.clone(),
                 work_chan.clone(),
                 result_chan.clone(),
+                Arc::clone(&state),
             )?;
 
             thread::spawn(move || {
@@ -440,7 +469,9 @@ impl Torrent {
         let pb = ProgressBar::new(self.length);
         pb.set_style(
             ProgressStyle::default_bar()
-                .template("{spinner:.green} {bytes}/{total_bytes} [{bar:40.cyan/blue}] {percent}%")
+                .template(
+                    "{spinner:.green} {bytes}/{total_bytes} [{bar:40.cyan/blue}] {percent}% {msg}",
+                )
                 .expect("Failed to set progress style")
                 .progress_chars("#>-"),
         );
@@ -448,17 +479,98 @@ impl Torrent {
         // Build torrent
         let mut data: Vec<u8> = vec![0; self.length as usize];
         let mut nb_pieces_downloaded = 0;
+        // Received bytes as of the last stall window
+        let mut bytes_at_last_window = state.received_bytes.load(Ordering::Relaxed);
+        // Conserve the session across brief stalls on sparse swarms; only abort
+        // after MAX_CONSECUTIVE_STALLS windows without new data
+        let mut consecutive_stalls: u32 = 0;
+        // Windows in a row without a completed piece, the other way a download stalls
+        let mut piece_stalls: u32 = 0;
         while nb_pieces_downloaded < self.pieces_hashes.len() {
-            // Receive a piece from result channel
-            let piece_result: PieceResult = match result_chan.1.recv() {
-                Ok(piece_result) => piece_result,
-                Err(_) => return Err(anyhow!("Error: could not receive piece from channel")),
+            // Activate endgame when few pieces remain
+            let remaining = self.pieces_hashes.len() - nb_pieces_downloaded;
+            if remaining <= ENDGAME_PIECES && !state.endgame.load(Ordering::Relaxed) {
+                state.endgame.store(true, Ordering::Relaxed);
+                warn!("Entering endgame mode: {} pieces remaining", remaining);
+                // Hand every missing piece out again: the tail of a download is
+                // slow because one peer at a time is asked for it, so let several
+                // peers fetch each piece and keep whichever arrives first
+                self.requeue_missing(&state, &work_chan.0);
+            }
+
+            // Say how many pieces are left: the bar rounds to 100% long before
+            // the last piece lands
+            pb.set_message(format!("{} pieces left", remaining));
+
+            // Receive a piece from result channel with timeout
+            let piece_result: PieceResult = match result_chan.1.recv_timeout(STALL_WINDOW) {
+                Ok(piece_result) => {
+                    consecutive_stalls = 0;
+                    piece_stalls = 0;
+                    piece_result
+                }
+                Err(_) => {
+                    // Two ways to give up: nothing arriving at all, or data
+                    // arriving that never completes a piece
+                    piece_stalls += 1;
+                    if piece_stalls >= MAX_PIECE_STALLS {
+                        return Err(anyhow!(
+                            "download stalled: no piece completed in {}s ({} of {} done)",
+                            MAX_PIECE_STALLS as u64 * STALL_WINDOW.as_secs(),
+                            nb_pieces_downloaded,
+                            self.pieces_hashes.len()
+                        ));
+                    }
+
+                    let received = state.received_bytes.load(Ordering::Relaxed);
+                    if received > bytes_at_last_window {
+                        // Data is still arriving, just slower than a piece per window
+                        info!(
+                            "No piece completed in {}s, but {} bytes arrived: continuing",
+                            STALL_WINDOW.as_secs(),
+                            received - bytes_at_last_window
+                        );
+                        bytes_at_last_window = received;
+                        consecutive_stalls = 0;
+                        // Hand the missing pieces out again: a piece no live peer
+                        // has will otherwise be retried by the same peers forever
+                        self.requeue_missing(&state, &work_chan.0);
+                        continue;
+                    }
+                    consecutive_stalls += 1;
+                    warn!(
+                        "No data received in {}s (stall {}/{})",
+                        STALL_WINDOW.as_secs(),
+                        consecutive_stalls,
+                        MAX_CONSECUTIVE_STALLS
+                    );
+                    if consecutive_stalls >= MAX_CONSECUTIVE_STALLS {
+                        return Err(anyhow!(
+                            "download stalled: no data received in {}s ({} of {} done)",
+                            MAX_CONSECUTIVE_STALLS as u64 * STALL_WINDOW.as_secs(),
+                            nb_pieces_downloaded,
+                            self.pieces_hashes.len()
+                        ));
+                    }
+                    // Nothing arrived: hand the missing pieces out again so
+                    // several peers work on each one before giving up
+                    self.requeue_missing(&state, &work_chan.0);
+                    // Keep the session alive through a transient gap
+                    continue;
+                }
             };
 
-            // Copy piece data
+            // Drop a piece the endgame already delivered from another peer.
+            // Only this loop marks pieces, so the check cannot race
+            if state.is_completed(piece_result.index) {
+                continue;
+            }
+
+            // Copy piece data, and only then count it as done
             let begin = self.get_piece_offset(piece_result.index) as usize;
             let end = begin + piece_result.length as usize;
             data[begin..end].copy_from_slice(&piece_result.data);
+            state.mark_completed(piece_result.index);
 
             // Update progress bar
             pb.inc(piece_result.length as u64);
@@ -468,6 +580,34 @@ impl Torrent {
         }
 
         Ok(data)
+    }
+
+    /// Send every piece that has not been received yet to the work channel again,
+    /// once the work channel has drained.
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - Download state telling which pieces are done.
+    /// * `work_tx` - Channel the workers take their work from.
+    fn requeue_missing(&self, state: &DownloadState, work_tx: &Sender<PieceWork>) {
+        // Pieces from the last requeue are still waiting: at most one copy of each
+        // missing piece sits in the queue
+        if !work_tx.is_empty() {
+            return;
+        }
+        for (index, piece_hash) in self.pieces_hashes.iter().enumerate() {
+            let piece_index = index as u32;
+            if state.is_completed(piece_index) {
+                continue;
+            }
+            let Ok(piece_length) = self.get_piece_length(piece_index) else {
+                continue;
+            };
+            let piece_work = PieceWork::new(piece_index, piece_hash.clone(), piece_length);
+            if work_tx.send(piece_work).is_err() {
+                return;
+            }
+        }
     }
 
     /// Get piece length.

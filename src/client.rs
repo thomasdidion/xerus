@@ -1166,7 +1166,11 @@ impl Client {
     ///
     /// The received block is copied directly into the piece buffer at the specified offset.
     /// Integrity verification happens later via SHA-1 hash of the complete piece.
-    pub fn read_piece(&mut self, message: Message, piece_work: &mut PieceWork) -> Result<()> {
+    ///
+    /// # Returns
+    ///
+    /// The number of block bytes stored into the piece buffer.
+    pub fn read_piece(&mut self, message: Message, piece_work: &mut PieceWork) -> Result<u32> {
         info!("Receive MESSAGE_PIECE from peer {:?}", self.peer.id);
 
         // Check if message id and payload are valid
@@ -1220,7 +1224,7 @@ impl Client {
         // Update requests counter
         piece_work.requests -= 1;
 
-        Ok(())
+        Ok(block_len)
     }
 
     /// Attempts to reconnect to the peer after a connection failure.
