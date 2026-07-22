@@ -42,12 +42,15 @@ mod tracker;
 mod worker;
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use clap::Parser;
 use torrent::*;
+
+// Chunk size used when extracting files from the part file
+const COPY_CHUNK_SIZE: usize = 1024 * 1024;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -78,6 +81,22 @@ fn sanitize_filename(filename: &str) -> String {
 }
 
 fn run(args: Args) -> Result<()> {
+    // The part file and the finished download are written into the directory the
+    // output path names: refuse before any network work when it is missing,
+    // creating it is the caller's job
+    let output_dir = args
+        .output
+        .as_deref()
+        .and_then(|output| Path::new(output).parent())
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !output_dir.is_dir() {
+        return Err(anyhow!(
+            "output directory '{}' does not exist",
+            output_dir.display()
+        ));
+    }
+
     let input = args.torrent.trim().to_lowercase();
 
     let mut torrent = Torrent::new();
@@ -92,64 +111,81 @@ fn run(args: Args) -> Result<()> {
         torrent.open_torrent(PathBuf::from(file_path))?;
     }
 
-    // Download torrent data
-    let data = torrent.download()?;
+    // Resolve the destination before downloading: the part file lives beside it,
+    // and an existing download is refused before any bytes are fetched
+    let destination = destination_path(&torrent, args.output.as_deref());
+    let part_dir = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
 
-    // Handle multi-file vs single-file torrents
+    if destination.exists() && !confirm_overwrite(&destination.display().to_string())? {
+        println!("Download cancelled.");
+        return Ok(());
+    }
+
+    torrent.set_output_dir(part_dir);
+
+    // Download into a sparse part file next to the destination
+    torrent.download()?;
+
+    // Publish the download: a single file is moved into place, a multi-file
+    // torrent is written out file by file
+    let part_path = torrent.part_file_path();
     if torrent.is_multi_file() {
-        write_multi_file(&torrent, &data, args.output.as_deref())?;
+        write_multi_file(&torrent, &part_path, &destination)?;
+        std::fs::remove_file(&part_path).map_err(|e| {
+            anyhow!(
+                "could not remove partial file '{}': {}",
+                part_path.display(),
+                e
+            )
+        })?;
     } else {
-        write_single_file(&torrent, &data, args.output.as_deref())?;
+        std::fs::rename(&part_path, &destination).map_err(|e| {
+            anyhow!(
+                "could not move '{}' to '{}': {}",
+                part_path.display(),
+                destination.display(),
+                e
+            )
+        })?;
     }
+
+    println!("Saved in \"{}\".", destination.display());
 
     Ok(())
 }
 
-/// Writes downloaded data to a single file.
-fn write_single_file(torrent: &Torrent, data: &[u8], output: Option<&str>) -> Result<()> {
-    let default_filename = sanitize_filename(torrent.name());
-    let output_filename = output.unwrap_or(&default_filename);
-    let output_filepath = PathBuf::from(output_filename);
-
-    // Check if output file already exists
-    if output_filepath.exists() && !confirm_overwrite(output_filename)? {
-        println!("Download cancelled.");
-        return Ok(());
+/// Path this torrent is written to: the explicit output, or the torrent name.
+fn destination_path(torrent: &Torrent, output: Option<&str>) -> PathBuf {
+    match output {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(sanitize_filename(torrent.name())),
     }
-
-    let mut output_file = File::create(&output_filepath)
-        .map_err(|e| anyhow!("could not create output file '{}': {}", output_filename, e))?;
-
-    output_file
-        .write_all(data)
-        .map_err(|e| anyhow!("could not write data to file '{}': {}", output_filename, e))?;
-
-    println!("Saved in \"{}\".", output_filename);
-    Ok(())
 }
 
-/// Writes downloaded data to multiple files in a directory structure.
-fn write_multi_file(torrent: &Torrent, data: &[u8], output: Option<&str>) -> Result<()> {
-    let base_dir = output
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| sanitize_filename(torrent.name()));
-    let base_path = PathBuf::from(&base_dir);
-
-    // Check if base directory already exists
-    if base_path.exists() && !confirm_overwrite(&base_dir)? {
-        println!("Download cancelled.");
-        return Ok(());
-    }
+/// Writes every file of a multi-file torrent out of the part file.
+///
+/// # Arguments
+///
+/// * `torrent` - Torrent being written.
+/// * `part_path` - Part file holding the complete torrent.
+/// * `base_dir` - Directory the files are written into.
+fn write_multi_file(torrent: &Torrent, part_path: &Path, base_dir: &Path) -> Result<()> {
+    let mut part = File::open(part_path)
+        .map_err(|e| anyhow!("could not open '{}': {}", part_path.display(), e))?;
 
     // Create base directory
-    std::fs::create_dir_all(&base_path)
-        .map_err(|e| anyhow!("could not create directory '{}': {}", base_dir, e))?;
+    std::fs::create_dir_all(base_dir)
+        .map_err(|e| anyhow!("could not create directory '{}': {}", base_dir.display(), e))?;
 
-    // Write each file at its correct offset
+    let mut chunk = vec![0u8; COPY_CHUNK_SIZE];
     let mut offset: u64 = 0;
     for file_info in torrent.files() {
         // Build file path from path components
-        let mut file_path = base_path.clone();
+        let mut file_path = base_dir.to_path_buf();
         for component in &file_info.path {
             file_path.push(sanitize_filename(component));
         }
@@ -160,46 +196,55 @@ fn write_multi_file(torrent: &Torrent, data: &[u8], output: Option<&str>) -> Res
                 .map_err(|e| anyhow!("could not create directory '{}': {}", parent.display(), e))?;
         }
 
-        // Calculate byte range for this file
-        let start = offset as usize;
-        let end = (offset + file_info.length) as usize;
-
-        // Bounds check
-        if end > data.len() {
-            return Err(anyhow!(
-                "file '{}' extends beyond downloaded data (offset {} + length {} > {})",
-                file_path.display(),
-                offset,
-                file_info.length,
-                data.len()
-            ));
-        }
-
-        // Write file data
+        // Stream this file's byte range out of the part file
         let mut output_file = File::create(&file_path)
             .map_err(|e| anyhow!("could not create file '{}': {}", file_path.display(), e))?;
-
-        output_file
-            .write_all(&data[start..end])
-            .map_err(|e| anyhow!("could not write to file '{}': {}", file_path.display(), e))?;
+        part.seek(SeekFrom::Start(offset))?;
+        let mut remaining = file_info.length;
+        while remaining > 0 {
+            let take = remaining.min(COPY_CHUNK_SIZE as u64) as usize;
+            part.read_exact(&mut chunk[..take])
+                .map_err(|e| anyhow!("could not read from '{}': {}", part_path.display(), e))?;
+            output_file
+                .write_all(&chunk[..take])
+                .map_err(|e| anyhow!("could not write to file '{}': {}", file_path.display(), e))?;
+            remaining -= take as u64;
+        }
 
         offset += file_info.length;
     }
 
-    println!("Saved in \"{}\".", base_dir);
     Ok(())
 }
 
 /// Prompts user to confirm overwriting existing file/directory.
 fn confirm_overwrite(name: &str) -> Result<bool> {
     println!("'{}' already exists.", name);
-    print!("Do you want to overwrite it? (y/N): ");
-    io::stdout().flush()?;
 
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    // Never wait on a prompt without a terminal to answer it
+    if !io::stdin().is_terminal() {
+        return Err(anyhow!(
+            "'{}' already exists and stdin is not a terminal; refusing to overwrite",
+            name
+        ));
+    }
 
-    Ok(matches!(input.trim().to_lowercase().as_str(), "y" | "yes"))
+    loop {
+        print!("Do you want to overwrite it? (y/N): ");
+        io::stdout().flush()?;
+
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+
+        let answer = input.trim().to_lowercase();
+        if matches!(answer.as_str(), "y" | "yes") {
+            return Ok(true);
+        }
+        if matches!(answer.as_str(), "n" | "no") || answer.is_empty() {
+            return Ok(false);
+        }
+        // Unrecognized answer: ask again
+    }
 }
 
 fn main() {

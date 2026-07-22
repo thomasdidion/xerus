@@ -46,8 +46,9 @@ use serde_bencode::{de, ser};
 use serde_bytes::ByteBuf;
 
 use std::fs::File;
-use std::io::Read;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
@@ -100,6 +101,20 @@ pub struct Torrent {
     peers: Vec<Peer>,
     /// File list for multi-file torrents (empty for single-file)
     files: Vec<FileInfo>,
+    /// Directory the finished download and its partial file live in
+    output_dir: PathBuf,
+}
+
+/// How a stalled download is picked up again, for its error message.
+///
+/// # Arguments
+///
+/// * `part_path` - Part file the verified pieces were kept in.
+fn resume_hint(part_path: &Path) -> String {
+    format!(
+        "verified pieces are kept in '{}', run the same command again to resume",
+        part_path.display()
+    )
 }
 
 /// Tells the workers to stop when dropped, so they exit whichever way the
@@ -416,7 +431,11 @@ impl Torrent {
     }
 
     /// Download torrent.
-    pub fn download(&self) -> Result<Vec<u8>> {
+    /// Verified pieces are written straight into a sparse part file in the output
+    /// directory, so progress survives a stall, a kill or a crash. Memory holds
+    /// one piece per worker downloading: queued and finished pieces stay on
+    /// disk. The part file is left in place for the caller to publish.
+    pub fn download(&self) -> Result<()> {
         println!(
             "Downloading {:?} ({:?} pieces)",
             self.name,
@@ -428,6 +447,30 @@ impl Torrent {
         // However this function returns, the workers hang up and exit
         let _stop_workers = StopWorkers(&state);
 
+        // Resume from the part file: re-hash each piece to find verified ones
+        let part_path = self.part_file_path();
+        let mut resumed = 0;
+        if let Some(mut existing) = Self::open_resumable(&part_path, self.length) {
+            let mut piece_buf = vec![0u8; self.piece_length as usize];
+            for (i, piece_hash) in self.pieces_hashes.iter().enumerate() {
+                let begin = self.get_piece_offset(i as u32);
+                let plen = self.get_piece_length(i as u32)? as usize;
+                existing.seek(SeekFrom::Start(begin))?;
+                if existing.read_exact(&mut piece_buf[..plen]).is_err() {
+                    break;
+                }
+                let mut hasher = Sha1::new();
+                hasher.update(&piece_buf[..plen]);
+                if hasher.finish().to_vec() == *piece_hash {
+                    state.mark_completed(i as u32);
+                    resumed += 1;
+                }
+            }
+        }
+        if resumed > 0 {
+            info!("Resuming download: {} pieces already verified", resumed);
+        }
+
         // Create work pieces channel
         let work_chan: (Sender<PieceWork>, Receiver<PieceWork>) = unbounded();
 
@@ -435,12 +478,15 @@ impl Torrent {
         let result_chan: (Sender<PieceResult>, Receiver<PieceResult>) = unbounded();
 
         // Create and send pieces to work channel
-        for index in 0..self.pieces_hashes.len() {
+        for (index, piece_hash) in self.pieces_hashes.iter().enumerate() {
+            // Skip pieces already verified from a previous partial download
+            if state.is_completed(index as u32) {
+                continue;
+            }
             // Create piece
             let piece_index = index as u32;
-            let piece_hash = self.pieces_hashes[index].clone();
             let piece_length = self.get_piece_length(piece_index)?;
-            let piece_work = PieceWork::new(piece_index, piece_hash, piece_length);
+            let piece_work = PieceWork::new(piece_index, piece_hash.clone(), piece_length);
 
             // Send piece to work channel
             if work_chan.0.send(piece_work).is_err() {
@@ -476,9 +522,25 @@ impl Torrent {
                 .progress_chars("#>-"),
         );
 
+        // On resume, start the progress bar at the bytes already verified
+        let mut resumed_bytes: u64 = 0;
+        for i in 0..self.pieces_hashes.len() as u32 {
+            if state.is_completed(i) {
+                resumed_bytes += u64::from(self.get_piece_length(i)?);
+            }
+        }
+        pb.inc(resumed_bytes);
+
         // Build torrent
-        let mut data: Vec<u8> = vec![0; self.length as usize];
-        let mut nb_pieces_downloaded = 0;
+        let mut nb_pieces_downloaded = resumed;
+        // Sparse part file holding the verified pieces; opened WITHOUT truncating
+        // so a resumed part keeps the pieces it already has
+        let mut part_writer = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&part_path)?;
+        part_writer.set_len(self.length)?;
         // Received bytes as of the last stall window
         let mut bytes_at_last_window = state.received_bytes.load(Ordering::Relaxed);
         // Conserve the session across brief stalls on sparse swarms; only abort
@@ -515,10 +577,11 @@ impl Torrent {
                     piece_stalls += 1;
                     if piece_stalls >= MAX_PIECE_STALLS {
                         return Err(anyhow!(
-                            "download stalled: no piece completed in {}s ({} of {} done)",
+                            "download stalled: no piece completed in {}s ({} of {} done); {}",
                             MAX_PIECE_STALLS as u64 * STALL_WINDOW.as_secs(),
                             nb_pieces_downloaded,
-                            self.pieces_hashes.len()
+                            self.pieces_hashes.len(),
+                            resume_hint(&part_path)
                         ));
                     }
 
@@ -546,10 +609,11 @@ impl Torrent {
                     );
                     if consecutive_stalls >= MAX_CONSECUTIVE_STALLS {
                         return Err(anyhow!(
-                            "download stalled: no data received in {}s ({} of {} done)",
+                            "download stalled: no data received in {}s ({} of {} done); {}",
                             MAX_CONSECUTIVE_STALLS as u64 * STALL_WINDOW.as_secs(),
                             nb_pieces_downloaded,
-                            self.pieces_hashes.len()
+                            self.pieces_hashes.len(),
+                            resume_hint(&part_path)
                         ));
                     }
                     // Nothing arrived: hand the missing pieces out again so
@@ -566,10 +630,11 @@ impl Torrent {
                 continue;
             }
 
-            // Copy piece data, and only then count it as done
-            let begin = self.get_piece_offset(piece_result.index) as usize;
-            let end = begin + piece_result.length as usize;
-            data[begin..end].copy_from_slice(&piece_result.data);
+            // Persist the verified piece at its offset in the part file, and
+            // only then count it as done
+            let begin = self.get_piece_offset(piece_result.index);
+            part_writer.seek(SeekFrom::Start(begin))?;
+            part_writer.write_all(&piece_result.data)?;
             state.mark_completed(piece_result.index);
 
             // Update progress bar
@@ -579,7 +644,48 @@ impl Torrent {
             nb_pieces_downloaded += 1;
         }
 
-        Ok(data)
+        // Push the finished download to disk; the caller publishes the part file
+        part_writer.sync_all()?;
+
+        Ok(())
+    }
+
+    /// Set the directory the finished download and its part file live in.
+    ///
+    /// # Arguments
+    ///
+    /// * `dir` - Directory holding the download.
+    pub fn set_output_dir(&mut self, dir: PathBuf) {
+        self.output_dir = dir;
+    }
+
+    /// Path of the sparse partial-download file used for resumability.
+    pub fn part_file_path(&self) -> PathBuf {
+        let hex: String = self
+            .info_hash
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        self.output_dir.join(format!("{}.part", hex))
+    }
+
+    /// Open the part file when it matches the expected torrent length.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Path of the part file.
+    /// * `length` - Expected total length in bytes.
+    fn open_resumable(path: &Path, length: u64) -> Option<File> {
+        let file = File::open(path).ok()?;
+        let valid = file
+            .metadata()
+            .map(|meta| meta.len() == length)
+            .unwrap_or(false);
+        if valid {
+            Some(file)
+        } else {
+            None
+        }
     }
 
     /// Send every piece that has not been received yet to the work channel again,
@@ -630,11 +736,13 @@ impl Torrent {
 
     /// Get piece offset.
     ///
+    /// The offset is 64-bit: a torrent past 4 GiB puts pieces beyond `u32::MAX`.
+    ///
     /// # Arguments
     ///
     /// * `index` - The piece index.
     ///
-    fn get_piece_offset(&self, index: u32) -> u32 {
-        index * self.piece_length
+    fn get_piece_offset(&self, index: u32) -> u64 {
+        u64::from(index) * u64::from(self.piece_length)
     }
 }

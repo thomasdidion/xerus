@@ -432,10 +432,10 @@ impl Worker {
         };
         client.set_connection_timeout(timeout)?;
 
-        // Reset piece counters
-        piece_work.requests = 0;
-        piece_work.requested = 0;
-        piece_work.downloaded = 0;
+        // Start the attempt from a clean piece: the block buffer is dropped and
+        // allocated again here, so a piece in the queue costs no memory
+        piece_work.reset();
+        piece_work.buffer();
 
         // Track when real piece data last arrived, to shed unproductive peers
         let no_data_timeout = if endgame {

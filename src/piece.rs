@@ -39,7 +39,7 @@ pub struct PieceWork {
     pub hash: Vec<u8>,
     /// Total length of the piece in bytes
     pub length: u32,
-    /// Buffer containing downloaded piece data (initialized to zeros)
+    /// Buffer holding the downloaded blocks, allocated when the piece is claimed
     pub data: Vec<u8>,
     /// Number of block requests sent for this piece
     pub requests: u32,
@@ -86,12 +86,33 @@ impl PieceWork {
             index,
             hash,
             length,
-            data: vec![0; length as usize],
+            data: Vec::new(),
             requests: 0,
             requested: 0,
             downloaded: 0,
             bounces: 0,
         }
+    }
+
+    /// Start a download attempt from a clean piece.
+    ///
+    /// The block buffer is released here and allocated again by
+    /// [`buffer`](Self::buffer), so a piece waiting in the work queue, or
+    /// bouncing between peers, holds no memory of its own. The bounce count is
+    /// kept, as it spans every peer the piece goes through.
+    pub fn reset(&mut self) {
+        self.requests = 0;
+        self.requested = 0;
+        self.downloaded = 0;
+        self.data = Vec::new();
+    }
+
+    /// Buffer for the downloaded blocks, allocated on first use.
+    pub fn buffer(&mut self) -> &mut [u8] {
+        if self.data.len() != self.length as usize {
+            self.data = vec![0; self.length as usize];
+        }
+        &mut self.data
     }
 }
 
