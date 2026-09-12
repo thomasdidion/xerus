@@ -72,6 +72,8 @@ const MAX_CONSECUTIVE_STALLS: u32 = 3;
 const MAX_PIECE_STALLS: u32 = 10;
 // Size of SHA-1 hash in bytes
 const SHA1_HASH_SIZE: usize = 20;
+// Largest piece length accepted; real torrents stay at or below 16 MiB
+const MAX_PIECE_LENGTH: u32 = 16 * 1024 * 1024;
 // Worker threads running at once, one per peer: refills stop here
 const MAX_WORKERS: usize = 200;
 
@@ -84,6 +86,34 @@ pub struct FileInfo {
     pub length: u64,
     /// Path components for this file (e.g., ["dir", "subdir", "file.txt"])
     pub path: Vec<String>,
+}
+
+/// Clean a single path component, rejecting anything that could escape the
+/// destination directory.
+///
+/// Separators and control characters are replaced, and empty, "." and ".."
+/// components are refused because a torrent's file list is
+/// attacker-controlled metadata: a newline or a terminal escape in a name
+/// must not reach the filesystem or the terminal.
+///
+/// # Arguments
+///
+/// * `component` - One path component from a torrent's file list.
+pub fn safe_component(component: &str) -> Option<String> {
+    let cleaned: String = component
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.trim().is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    Some(cleaned)
 }
 
 /// Contains all metadata from the torrent file and coordinates the download
@@ -200,7 +230,11 @@ impl BencodeInfo {
         if let Some(length) = self.length {
             Ok(length)
         } else if let Some(ref files) = self.files {
-            Ok(files.iter().map(|f| f.length).sum())
+            // The sizes are the file's to choose: a sum past u64 is malformed
+            files
+                .iter()
+                .try_fold(0u64, |total, f| total.checked_add(f.length))
+                .ok_or_else(|| anyhow!("torrent file sizes overflow"))
         } else {
             Err(anyhow!("torrent has neither length nor files"))
         }
@@ -311,8 +345,10 @@ impl Torrent {
         self.pieces_hashes = bencode.info.split_pieces_hashes()?;
         self.piece_length = bencode.info.piece_length;
         self.length = bencode.info.total_length()?;
+        self.check_layout()?;
         self.name = bencode.info.name.to_owned();
         self.files = bencode.info.file_list();
+        self.check_paths()?;
 
         // Peers are looked up by download, once the part file shows any are needed
         self.peer_id = peer_id;
@@ -383,7 +419,9 @@ impl Torrent {
         self.pieces_hashes = info.split_pieces_hashes()?;
         self.piece_length = info.piece_length;
         self.length = info.total_length()?;
+        self.check_layout()?;
         self.files = info.file_list();
+        self.check_paths()?;
         if self.name.is_empty() {
             self.name = info.name;
         }
@@ -874,14 +912,60 @@ impl Torrent {
     ///
     fn get_piece_length(&self, index: u32) -> Result<u32> {
         let begin: u64 = u64::from(index) * u64::from(self.piece_length);
-        let mut end: u64 = begin + u64::from(self.piece_length);
-
-        // Prevent unbounded values
-        if end > self.length {
-            end = self.length;
+        if begin >= self.length {
+            return Err(anyhow!("piece {} beyond torrent length", index));
         }
+        // The last piece is cut short at the end of the data
+        let end = (begin + u64::from(self.piece_length)).min(self.length);
 
-        Ok((end - begin) as u32)
+        // At most `piece_length`, so it fits
+        Ok(u32::try_from(end - begin)?)
+    }
+
+    /// Check that the torrent's own numbers agree before any are used.
+    ///
+    /// A `.torrent` or a peer's metadata chooses the piece length, the total
+    /// length and the number of hashes; trusting them unchecked sizes buffers
+    /// and offsets from whatever they say.
+    fn check_layout(&self) -> Result<()> {
+        if self.piece_length == 0 || self.piece_length > MAX_PIECE_LENGTH {
+            return Err(anyhow!("unsupported piece length: {}", self.piece_length));
+        }
+        if self.length == 0 {
+            return Err(anyhow!("torrent has no data"));
+        }
+        let expected = self.length.div_ceil(u64::from(self.piece_length));
+        if self.pieces_hashes.len() as u64 != expected {
+            return Err(anyhow!(
+                "torrent lists {} pieces but its length needs {}",
+                self.pieces_hashes.len(),
+                expected
+            ));
+        }
+        if u32::try_from(expected).is_err() {
+            return Err(anyhow!("torrent has too many pieces: {}", expected));
+        }
+        Ok(())
+    }
+
+    /// Check that every file path in the torrent stays inside the destination.
+    ///
+    /// Runs as soon as the file list is read, before any tracker, DHT or peer
+    /// traffic, so a hostile torrent fails with the real reason.
+    fn check_paths(&self) -> Result<()> {
+        for file_info in &self.files {
+            if let Some(bad) = file_info
+                .path
+                .iter()
+                .find(|component| safe_component(component).is_none())
+            {
+                return Err(anyhow!(
+                    "torrent contains an unsafe path component: {:?}",
+                    bad
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Get piece offset.

@@ -68,16 +68,37 @@ struct Args {
 }
 
 /// Sanitize a filename to prevent path traversal and basic issues.
+///
+/// # Arguments
+///
+/// * `filename` - Suggested filename from the torrent metadata.
 fn sanitize_filename(filename: &str) -> String {
-    // Replace path separators with underscores to prevent directory traversal
-    let safe_name = filename.replace(['/', '\\'], "_");
+    safe_component(filename).unwrap_or_else(|| "download".to_string())
+}
 
-    // Use default name if empty
-    if safe_name.trim().is_empty() {
-        "download".to_string()
-    } else {
-        safe_name
+/// Path of one file inside the destination directory.
+///
+/// # Arguments
+///
+/// * `base_dir` - Directory the download is written into.
+/// * `components` - Path components of the file, from the torrent metadata.
+fn file_path_within(base_dir: &Path, components: &[String]) -> Result<PathBuf> {
+    let mut file_path = base_dir.to_path_buf();
+    for component in components {
+        let safe = safe_component(component)
+            .ok_or_else(|| anyhow!("torrent contains an unsafe path component: {:?}", component))?;
+        file_path.push(safe);
     }
+
+    // Defence in depth: the joined path must stay under the destination
+    if !file_path.starts_with(base_dir) {
+        return Err(anyhow!(
+            "file path '{}' escapes the destination directory",
+            file_path.display()
+        ));
+    }
+
+    Ok(file_path)
 }
 
 fn run(args: Args) -> Result<()> {
@@ -184,11 +205,9 @@ fn write_multi_file(torrent: &Torrent, part_path: &Path, base_dir: &Path) -> Res
     let mut chunk = vec![0u8; COPY_CHUNK_SIZE];
     let mut offset: u64 = 0;
     for file_info in torrent.files() {
-        // Build file path from path components
-        let mut file_path = base_dir.to_path_buf();
-        for component in &file_info.path {
-            file_path.push(sanitize_filename(component));
-        }
+        // Build file path from path components, refusing anything that could
+        // escape the destination directory
+        let file_path = file_path_within(base_dir, &file_info.path)?;
 
         // Create parent directories if needed
         if let Some(parent) = file_path.parent() {

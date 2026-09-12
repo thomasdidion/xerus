@@ -44,6 +44,12 @@ const MAX_HTTP_RESPONSE_SIZE: usize = 1024 * 1024;
 const UDP_TRACKER_MAGIC: u64 = 0x41727101980;
 // UDP tracker socket timeout in seconds
 const UDP_TRACKER_TIMEOUT_SECS: u64 = 5;
+// HTTP tracker request timeout in seconds: a TLS handshake plus a request, so
+// more patience than a single datagram exchange needs
+const HTTP_TRACKER_TIMEOUT_SECS: u64 = 30;
+// Trackers queried before the rest of the announce list is ignored: the list
+// comes from the torrent, so its length is not ours to trust
+const MAX_TRACKER_QUERIES: usize = 20;
 // Default UDP tracker port
 const UDP_TRACKER_DEFAULT_PORT: u16 = 6969;
 
@@ -99,30 +105,37 @@ pub fn request_peers(
     let mut all_peers = Vec::new();
     let mut seen = HashSet::new();
 
-    for tier in tiers {
-        for url in tier {
-            match query_single_tracker(url, info_hash, peer_id, port, length) {
-                Ok(peers) => {
-                    let new_count = peers
-                        .into_iter()
-                        .filter(|peer| seen.insert((peer.ip, peer.port)))
-                        .take(MAX_PEERS - all_peers.len())
-                        .map(|peer| all_peers.push(peer))
-                        .count();
-                    debug!(
-                        "Tracker {}: {} new peers (total: {})",
-                        url,
-                        new_count,
-                        all_peers.len()
-                    );
-                }
-                Err(e) => debug!("Tracker {}: {}", url, e),
+    // The announce list comes from the torrent, so stop after
+    // MAX_TRACKER_QUERIES trackers however many it lists
+    for (queried, url) in tiers.iter().flatten().enumerate() {
+        if queried == MAX_TRACKER_QUERIES {
+            warn!(
+                "Queried {} trackers, ignoring the rest of the announce list",
+                MAX_TRACKER_QUERIES
+            );
+            break;
+        }
+        match query_single_tracker(url, info_hash, peer_id, port, length) {
+            Ok(peers) => {
+                let new_count = peers
+                    .into_iter()
+                    .filter(|peer| seen.insert((peer.ip, peer.port)))
+                    .take(MAX_PEERS - all_peers.len())
+                    .map(|peer| all_peers.push(peer))
+                    .count();
+                debug!(
+                    "Tracker {}: {} new peers (total: {})",
+                    url,
+                    new_count,
+                    all_peers.len()
+                );
             }
+            Err(e) => debug!("Tracker {}: {}", url, e),
+        }
 
-            // Stop querying trackers if we have enough peers
-            if all_peers.len() >= MAX_PEERS {
-                break;
-            }
+        // Stop querying trackers if we have enough peers
+        if all_peers.len() >= MAX_PEERS {
+            break;
         }
     }
 
@@ -159,8 +172,16 @@ fn query_single_tracker(
         query_udp_tracker(announce, info_hash, peer_id, port, length)
     } else if announce.starts_with("http://") || announce.starts_with("https://") {
         let url = build_tracker_url(info_hash, announce, peer_id, port, length)?;
-        let response = reqwest::blocking::get(&url)?;
-        let bytes = response.bytes()?;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(HTTP_TRACKER_TIMEOUT_SECS))
+            .build()?;
+        let response = client.get(&url).send()?;
+        // Read one byte past the cap: the body length is the tracker's to
+        // choose, so it must not be buffered whole before the check
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_HTTP_RESPONSE_SIZE as u64 + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_HTTP_RESPONSE_SIZE {
             return Err(anyhow!("HTTP tracker response too large"));
         }
@@ -268,9 +289,13 @@ fn query_udp_tracker(
 
     let action = reader.read_u32::<BigEndian>()?;
     if action == 3 {
-        // Error response
-        let error_msg_len = len - 8;
-        let error_msg = String::from_utf8_lossy(&buf[8..8 + error_msg_len]);
+        // Error response: action, transaction ID, then the message. The
+        // length comes from the network, so a short reply is refused
+        // rather than read past
+        if len < 8 {
+            return Err(anyhow!("UDP tracker sent a truncated error response"));
+        }
+        let error_msg = String::from_utf8_lossy(&buf[8..len]);
         return Err(anyhow!("UDP tracker error: {}", error_msg));
     }
     if action != 1 {

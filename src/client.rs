@@ -74,6 +74,8 @@ const IO_TIMEOUT_SECS: u64 = 10;
 const METADATA_PIECE_SIZE: u32 = 16384;
 // Maximum metadata size to accept from peers (16 MiB)
 const MAX_METADATA_SIZE: u32 = 16 * 1024 * 1024;
+// Maximum message size to accept from peers (256 KiB)
+const MAX_MESSAGE_SIZE: usize = 256 * 1024;
 
 // BEP 9 metadata message types
 const METADATA_MSG_REQUEST: u8 = 0;
@@ -774,6 +776,14 @@ impl Client {
             return Ok(Message::new(MESSAGE_KEEPALIVE));
         }
 
+        // Message length is peer-supplied: reject before the buffer is sized from it
+        if message_len > MAX_MESSAGE_SIZE {
+            return Err(anyhow!(
+                "peer sent an oversized message ({} bytes)",
+                message_len
+            ));
+        }
+
         // Read message
         let mut message_buf: Vec<u8> = vec![0; message_len];
         if self.conn.read_exact(&mut message_buf).is_err() {
@@ -1175,7 +1185,7 @@ impl Client {
 
         // Check if message id and payload are valid
         if message.id != MESSAGE_PIECE || message.payload.to_vec().len() < 8 {
-            return Err(anyhow!("received invalid MESSAGE_HAVE from peer"));
+            return Err(anyhow!("received invalid MESSAGE_PIECE from peer"));
         }
 
         // Get message payload
@@ -1198,11 +1208,20 @@ impl Client {
         let block: Vec<u8> = payload[8..].to_vec();
         let block_len: u32 = block.len() as u32;
 
-        // Check if byte offset is valid
-        if begin + block_len > piece_work.length {
+        // Check if byte offset is valid: both values are the peer's, so the
+        // sum must not wrap past the check
+        if begin
+            .checked_add(block_len)
+            .is_none_or(|end| end > piece_work.length)
+        {
             return Err(anyhow!(
                 "received invalid byte offset within piece from peer"
             ));
+        }
+
+        // A block we did not ask for: counting it would underflow the counter
+        if piece_work.requests == 0 {
+            return Err(anyhow!("received an unrequested block from peer"));
         }
 
         info!(
@@ -1214,9 +1233,8 @@ impl Client {
         );
 
         // Add block to piece data
-        for i in 0..block_len {
-            piece_work.data[begin as usize + i as usize] = block[i as usize];
-        }
+        let begin = begin as usize;
+        piece_work.buffer()[begin..begin + block.len()].copy_from_slice(&block);
 
         // Update downloaded data counter
         piece_work.downloaded += block_len;

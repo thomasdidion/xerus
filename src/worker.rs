@@ -425,10 +425,10 @@ impl Worker {
         };
         client.set_connection_timeout(timeout)?;
 
-        // Start the attempt from a clean piece: the block buffer is dropped and
-        // allocated again here, so a piece in the queue costs no memory
+        // Start the attempt from a clean piece: the block buffer is dropped, and
+        // allocated again when the first block arrives, so a piece in the
+        // queue or bouncing between peers costs no memory
         piece_work.reset();
-        piece_work.buffer();
 
         // Track when real piece data last arrived, to shed unproductive peers
         let no_data_timeout = if endgame {
