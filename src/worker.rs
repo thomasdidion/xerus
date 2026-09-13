@@ -112,10 +112,6 @@ impl Worker {
     /// * `work_chan` - Tuple of (sender, receiver) for piece work coordination
     /// * `result_chan` - Tuple of (sender, receiver) for completed piece results
     /// * `state` - Download state shared with the download loop and the other workers
-    ///
-    /// # Returns
-    ///
-    /// Returns a `Result<Worker>` with the configured worker instance.
     pub fn new(
         peer: Peer,
         peer_id: Vec<u8>,
@@ -123,18 +119,15 @@ impl Worker {
         work_chan: (Sender<PieceWork>, Receiver<PieceWork>),
         result_chan: (Sender<PieceResult>, Receiver<PieceResult>),
         state: Arc<DownloadState>,
-    ) -> Result<Worker> {
-        // Create a new worker
-        let worker = Worker {
+    ) -> Worker {
+        Worker {
             peer,
             peer_id,
             info_hash,
             work_chan,
             result_chan,
             state,
-        };
-
-        Ok(worker)
+        }
     }
 
     /// Start worker.

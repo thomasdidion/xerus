@@ -45,17 +45,22 @@ use serde::{Deserialize, Serialize};
 use serde_bencode::{de, ser};
 use serde_bytes::ByteBuf;
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 // Default port for BitTorrent client connections
 const PORT: u16 = 6881;
+// Tracker peers enough to start without a DHT lookup: the lookup costs up to
+// DHT_LOOKUP_TIMEOUT, and the download still asks the DHT once peers go quiet
+const ENOUGH_TRACKER_PEERS: usize = 30;
 // Pieces remaining when the endgame starts
 const ENDGAME_PIECES: usize = 5;
 // Window the download loop waits on the piece channel before checking progress
@@ -67,6 +72,8 @@ const MAX_CONSECUTIVE_STALLS: u32 = 3;
 const MAX_PIECE_STALLS: u32 = 10;
 // Size of SHA-1 hash in bytes
 const SHA1_HASH_SIZE: usize = 20;
+// Worker threads running at once, one per peer: refills stop here
+const MAX_WORKERS: usize = 200;
 
 /// Represents a BitTorrent torrent and manages the download process.
 ///
@@ -103,6 +110,9 @@ pub struct Torrent {
     files: Vec<FileInfo>,
     /// Directory the finished download and its partial file live in
     output_dir: PathBuf,
+    /// DHT handle, kept for the download to look for more peers when the ones
+    /// it holds go quiet
+    dht: Option<Arc<Dht>>,
 }
 
 /// How a stalled download is picked up again, for its error message.
@@ -304,37 +314,7 @@ impl Torrent {
         self.name = bencode.info.name.to_owned();
         self.files = bencode.info.file_list();
 
-        // Start DHT bootstrap in background before the blocking tracker query
-        let dht = Dht::new().ok();
-
-        // Query trackers (may fail or be skipped if no trackers exist)
-        let tracker_peers =
-            tracker::request_peers(&self.tiers, &self.info_hash, &peer_id, PORT, self.length)
-                .unwrap_or_default();
-
-        // Supplement with DHT (essential when no trackers present)
-        println!("Searching for peers via DHT...");
-        let mut all_peers = dht::merge_dht_peers(tracker_peers, &dht, &self.info_hash);
-
-        // DHT can be slow; retry discovery a few times
-        for attempt in 0..3 {
-            if !all_peers.is_empty() {
-                break;
-            }
-            warn!(
-                "No DHT peers yet, retrying discovery (attempt {})...",
-                attempt + 1
-            );
-            all_peers = dht::merge_dht_peers(vec![], &dht, &self.info_hash);
-        }
-
-        if all_peers.is_empty() {
-            return Err(anyhow!("no peers found from trackers or DHT"));
-        }
-        for (i, peer) in all_peers.iter_mut().enumerate() {
-            peer.id = i as u32;
-        }
-        self.peers = all_peers;
+        // Peers are looked up by download, once the part file shows any are needed
         self.peer_id = peer_id;
 
         Ok(())
@@ -355,59 +335,40 @@ impl Torrent {
 
         let peer_id = Self::generate_peer_id();
 
-        // Start DHT bootstrap before the blocking tracker query
-        let dht = Dht::new().ok();
-
-        // Query trackers (may fail for magnet links with no working trackers)
-        let tracker_peers =
-            tracker::request_peers(&self.tiers, &self.info_hash, &peer_id, PORT, self.length)
-                .unwrap_or_default();
-
-        // DHT is especially important for magnet links
-        println!("Searching for peers via DHT...");
-        let mut all_peers = dht::merge_dht_peers(tracker_peers, &dht, &self.info_hash);
-
-        // DHT can be slow, retry peer discovery a few times
-        for attempt in 0..3 {
-            if !all_peers.is_empty() {
-                break;
-            }
-            warn!(
-                "No DHT peers yet, retrying discovery (attempt {})...",
-                attempt + 1
-            );
-            all_peers = dht::merge_dht_peers(vec![], &dht, &self.info_hash);
-        }
-
-        if all_peers.is_empty() {
-            return Err(anyhow!("no peers found from trackers or DHT"));
-        }
-        for (i, peer) in all_peers.iter_mut().enumerate() {
-            peer.id = i as u32;
-        }
-        self.peers = all_peers;
+        self.discover_peers(&peer_id)?;
         self.peer_id = peer_id.clone();
 
-        // Fetch metadata from peers, with DHT retries if peers are unreachable
-        let mut metadata =
-            magnet::fetch_metadata_from_peers(&self.peers, &peer_id, &self.info_hash);
+        // Fetch metadata from peers; each retry asks the DHT for more peers and
+        // dials the ones no attempt has tried yet, newly found ones first
+        let mut tried = Vec::new();
+        let window = magnet::metadata_window(&self.peers, &mut tried, 0);
+        let mut metadata = magnet::fetch_metadata_from_peers(&window, &peer_id, &self.info_hash);
         let mut retries = 0;
         while metadata.is_err() && retries < 3 {
-            warn!(
-                "Metadata fetch failed, retrying with fresh DHT peers (attempt {})...",
-                retries + 1
+            retries += 1;
+            // Merge into the peers already held: a lookup mostly returns the
+            // same swarm, and a peer listed twice would get two workers
+            let offset = self.peers.len();
+            self.peers = dht::merge_dht_peers(
+                std::mem::take(&mut self.peers),
+                self.dht.as_deref(),
+                &self.info_hash,
             );
-            let fresh_peers = dht::merge_dht_peers(vec![], &dht, &self.info_hash);
-            if fresh_peers.is_empty() {
+            for (i, peer) in self.peers.iter_mut().enumerate().skip(offset) {
+                peer.id = i as u32;
+            }
+
+            let window = magnet::metadata_window(&self.peers, &mut tried, offset);
+            if window.is_empty() {
                 break;
             }
-            let offset = self.peers.len();
-            self.peers.extend(fresh_peers);
-            for i in offset..self.peers.len() {
-                self.peers[i].id = i as u32;
-            }
-            metadata = magnet::fetch_metadata_from_peers(&self.peers, &peer_id, &self.info_hash);
-            retries += 1;
+            warn!(
+                "Metadata fetch failed, retrying with {} untried peer(s), {} new from DHT (attempt {})...",
+                window.len(),
+                self.peers.len() - offset,
+                retries
+            );
+            metadata = magnet::fetch_metadata_from_peers(&window, &peer_id, &self.info_hash);
         }
 
         let metadata = metadata?;
@@ -430,12 +391,85 @@ impl Torrent {
         Ok(())
     }
 
+    /// Find peers from the trackers and the DHT.
+    ///
+    /// The DHT is kept on the torrent afterwards: the download asks it for more
+    /// peers when the ones it holds go quiet.
+    ///
+    /// # Arguments
+    ///
+    /// * `peer_id` - 20-byte identifier this client announces itself with.
+    fn discover_peers(&mut self, peer_id: &[u8]) -> Result<()> {
+        // Start DHT bootstrap in background before the blocking tracker query
+        let (dht, dht_error) = match Dht::new() {
+            Ok(dht) => (Some(Arc::new(dht)), None),
+            Err(e) => {
+                warn!("DHT unavailable: {}", e);
+                (None, Some(e))
+            }
+        };
+
+        // Query trackers (fails when there are none, or none answers)
+        let (tracker_peers, tracker_error) = match tracker::request_peers(
+            &self.tiers,
+            &self.info_hash,
+            peer_id,
+            PORT,
+            self.length,
+        ) {
+            Ok(peers) => (peers, None),
+            Err(e) => {
+                warn!("Tracker query failed: {}", e);
+                (vec![], Some(e))
+            }
+        };
+
+        // Supplement with DHT (essential when no trackers are present), unless
+        // the trackers already gave enough peers to start on
+        let mut all_peers = if tracker_peers.len() >= ENOUGH_TRACKER_PEERS {
+            tracker_peers
+        } else {
+            println!("Searching for peers via DHT...");
+            dht::merge_dht_peers(tracker_peers, dht.as_deref(), &self.info_hash)
+        };
+
+        // DHT can be slow; retry discovery a few times
+        for attempt in 0..3 {
+            if !all_peers.is_empty() || dht.is_none() {
+                break;
+            }
+            warn!(
+                "No DHT peers yet, retrying discovery (attempt {})...",
+                attempt + 1
+            );
+            all_peers = dht::merge_dht_peers(vec![], dht.as_deref(), &self.info_hash);
+        }
+
+        if all_peers.is_empty() {
+            // Say why each source came up empty, not only that both did
+            let trackers = tracker_error.map_or_else(|| "no peers".to_string(), |e| e.to_string());
+            let dht_reason = dht_error.map_or_else(|| "no peers".to_string(), |e| e.to_string());
+            return Err(anyhow!(
+                "no peers found (trackers: {}; DHT: {})",
+                trackers,
+                dht_reason
+            ));
+        }
+        for (i, peer) in all_peers.iter_mut().enumerate() {
+            peer.id = i as u32;
+        }
+        self.peers = all_peers;
+        self.dht = dht;
+
+        Ok(())
+    }
+
     /// Download torrent.
     /// Verified pieces are written straight into a sparse part file in the output
     /// directory, so progress survives a stall, a kill or a crash. Memory holds
     /// one piece per worker downloading: queued and finished pieces stay on
     /// disk. The part file is left in place for the caller to publish.
-    pub fn download(&self) -> Result<()> {
+    pub fn download(&mut self) -> Result<()> {
         println!(
             "Downloading {:?} ({:?} pieces)",
             self.name,
@@ -471,6 +505,12 @@ impl Torrent {
             info!("Resuming download: {} pieces already verified", resumed);
         }
 
+        // A magnet link already found peers to fetch its metadata
+        if resumed < self.pieces_hashes.len() && self.peers.is_empty() {
+            let peer_id = self.peer_id.clone();
+            self.discover_peers(&peer_id)?;
+        }
+
         // Create work pieces channel
         let work_chan: (Sender<PieceWork>, Receiver<PieceWork>) = unbounded();
 
@@ -496,20 +536,23 @@ impl Torrent {
 
         // Init workers. They are not joined on return: one may sit in a socket
         // timeout for a while, and the finished flag already sends each home
-        for peer in &self.peers {
-            let worker = Worker::new(
-                peer.clone(),
-                self.peer_id.clone(),
-                self.info_hash.clone(),
-                work_chan.clone(),
-                result_chan.clone(),
-                Arc::clone(&state),
-            )?;
-
-            thread::spawn(move || {
-                worker.start_download();
-            });
-        }
+        let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        let started = self.spawn_workers(
+            self.peers.clone(),
+            &mut workers,
+            &work_chan,
+            &result_chan,
+            &state,
+        );
+        // Peers carrying a worker, so a refill only starts workers for new ones
+        let mut known_peers: HashSet<(Ipv4Addr, u16)> = self
+            .peers
+            .iter()
+            .take(started)
+            .map(|peer| (peer.ip, peer.port))
+            .collect();
+        // Identifier handed to the peer of the next worker started
+        let mut next_peer_id = self.peers.len() as u32;
 
         // Create progress bar
         let pb = ProgressBar::new(self.length);
@@ -599,6 +642,24 @@ impl Torrent {
                         // has will otherwise be retried by the same peers forever
                         self.requeue_missing(&state, &work_chan.0);
                         continue;
+                    }
+                    // The peers in hand may be spent: ask the swarm for
+                    // others before the session gives up on it
+                    let added = self.refill_workers(
+                        &mut known_peers,
+                        &mut next_peer_id,
+                        &mut workers,
+                        &work_chan,
+                        &result_chan,
+                        &state,
+                    );
+                    if added > 0 {
+                        info!(
+                            "No data in {}s: {} new peer(s) from DHT",
+                            STALL_WINDOW.as_secs(),
+                            added
+                        );
+                        self.requeue_missing(&state, &work_chan.0);
                     }
                     consecutive_stalls += 1;
                     warn!(
@@ -714,6 +775,95 @@ impl Torrent {
                 return;
             }
         }
+    }
+
+    /// Start a worker thread for each peer handed to it, up to `MAX_WORKERS`
+    /// running at once; peers past the cap are left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `peers` - Peers to start a worker for.
+    /// * `workers` - Handles of the workers started so far; the ones that
+    ///   exited are pruned here, the new ones are added.
+    /// * `work_chan` - Channel the new workers take their work from.
+    /// * `result_chan` - Channel the new workers report finished pieces on.
+    /// * `state` - Download state shared with the workers.
+    fn spawn_workers(
+        &self,
+        peers: Vec<Peer>,
+        workers: &mut Vec<JoinHandle<()>>,
+        work_chan: &(Sender<PieceWork>, Receiver<PieceWork>),
+        result_chan: &(Sender<PieceResult>, Receiver<PieceResult>),
+        state: &Arc<DownloadState>,
+    ) -> usize {
+        workers.retain(|handle| !handle.is_finished());
+        let room = MAX_WORKERS.saturating_sub(workers.len());
+
+        let mut nb_spawned = 0;
+        for peer in peers.into_iter().take(room) {
+            let worker = Worker::new(
+                peer,
+                self.peer_id.clone(),
+                self.info_hash.clone(),
+                work_chan.clone(),
+                result_chan.clone(),
+                Arc::clone(state),
+            );
+
+            workers.push(thread::spawn(move || {
+                worker.start_download();
+            }));
+            nb_spawned += 1;
+        }
+
+        nb_spawned
+    }
+
+    /// Start a worker for swarm peers this session is not using yet, as far
+    /// as `MAX_WORKERS` leaves room.
+    ///
+    /// # Arguments
+    ///
+    /// * `known` - Peers already carrying a worker, by address.
+    /// * `next_peer_id` - Identifier handed to the next peer picked up.
+    /// * `workers` - Handles of the workers started so far.
+    /// * `work_chan` - Channel the new workers take their work from.
+    /// * `result_chan` - Channel the new workers report finished pieces on.
+    /// * `state` - Download state shared with the workers.
+    fn refill_workers(
+        &self,
+        known: &mut HashSet<(Ipv4Addr, u16)>,
+        next_peer_id: &mut u32,
+        workers: &mut Vec<JoinHandle<()>>,
+        work_chan: &(Sender<PieceWork>, Receiver<PieceWork>),
+        result_chan: &(Sender<PieceResult>, Receiver<PieceResult>),
+        state: &Arc<DownloadState>,
+    ) -> usize {
+        workers.retain(|handle| !handle.is_finished());
+        let room = MAX_WORKERS.saturating_sub(workers.len());
+        if room == 0 {
+            return 0;
+        }
+
+        // The peers held may have gone quiet while the swarm still serves
+        let candidates = dht::merge_dht_peers(vec![], self.dht.as_deref(), &self.info_hash);
+        let mut fresh: Vec<Peer> = Vec::new();
+
+        // Only peers that get a worker count as known, so the rest stay
+        // eligible for a later refill
+        for mut peer in candidates {
+            if fresh.len() >= room {
+                break;
+            }
+            if !known.insert((peer.ip, peer.port)) {
+                continue;
+            }
+            peer.id = *next_peer_id;
+            *next_peer_id += 1;
+            fresh.push(peer);
+        }
+
+        self.spawn_workers(fresh, workers, work_chan, result_chan, state)
     }
 
     /// Get piece length.

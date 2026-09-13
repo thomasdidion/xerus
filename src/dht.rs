@@ -1536,12 +1536,11 @@ impl Drop for Dht {
 /// * `info_hash` - 20-byte SHA-1 info hash of the torrent.
 pub(crate) fn merge_dht_peers(
     mut peers: Vec<Peer>,
-    dht: &Option<Dht>,
+    dht: Option<&Dht>,
     info_hash: &[u8],
 ) -> Vec<Peer> {
-    let dht = match dht {
-        Some(d) => d,
-        None => return peers,
+    let Some(dht) = dht else {
+        return peers;
     };
     let info_hash_arr: [u8; 20] = match info_hash.try_into() {
         Ok(arr) => arr,

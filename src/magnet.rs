@@ -87,6 +87,36 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
     })
 }
 
+/// Peers the next metadata attempt dials, marked as tried.
+///
+/// Only peers no earlier attempt dialed are picked, so a first window made of
+/// dead peers does not hide the ones further down. Peers from `newest` on
+/// (the ones a retry just discovered) go first; the rest of the untried
+/// peers fill the window after them. Empty once every peer has been tried.
+///
+/// # Arguments
+///
+/// * `peers` - List of discovered peers.
+/// * `tried` - Which peers an earlier attempt dialed; grown to `peers.len()`.
+/// * `newest` - Index of the first peer added since the last attempt.
+pub fn metadata_window(peers: &[Peer], tried: &mut Vec<bool>, newest: usize) -> Vec<Peer> {
+    tried.resize(peers.len(), false);
+    let newest = newest.min(peers.len());
+    let order = (newest..peers.len()).chain(0..newest);
+
+    let mut window = Vec::with_capacity(MAX_METADATA_PEERS);
+    for index in order {
+        if window.len() == MAX_METADATA_PEERS {
+            break;
+        }
+        if !tried[index] {
+            tried[index] = true;
+            window.push(peers[index].clone());
+        }
+    }
+    window
+}
+
 /// Fetch torrent metadata from peers using ut_metadata extension (BEP 9).
 ///
 /// Connects to multiple peers in parallel and returns metadata from the first
@@ -94,7 +124,7 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
 ///
 /// # Arguments
 ///
-/// * `peers` - List of discovered peers to try.
+/// * `peers` - Peers to dial, all at once (see `metadata_window`).
 /// * `peer_id` - 20-byte unique identifier for this client instance.
 /// * `info_hash` - 20-byte SHA-1 hash of the bencoded info dictionary.
 ///
@@ -109,7 +139,7 @@ pub fn fetch_metadata_from_peers(
     let done = Arc::new(AtomicBool::new(false));
 
     // Spawn threads for peers in parallel
-    for peer in peers.iter().take(MAX_METADATA_PEERS).cloned() {
+    for peer in peers.iter().cloned() {
         let tx = tx.clone();
         let done = Arc::clone(&done);
         let peer_id = peer_id.to_vec();
