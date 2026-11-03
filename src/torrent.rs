@@ -39,6 +39,7 @@ use anyhow::{anyhow, Result};
 use boring::sha::Sha1;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use indicatif::{ProgressBar, ProgressStyle};
+use rand::distr::Alphanumeric;
 use rand::seq::SliceRandom;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -274,17 +275,40 @@ impl Torrent {
         Default::default()
     }
 
-    /// Generates a random 20-byte peer ID.
+    /// Generates a 20-byte peer ID in the Azureus style: the `-XR` client
+    /// prefix with the crate version, then 12 random alphanumeric characters.
     ///
-    /// The peer ID uniquely identifies this client instance in the BitTorrent swarm.
-    /// It is randomly generated for each session to prevent tracking.
+    /// Trackers and peers read the prefix to tell which client is calling, and
+    /// some turn away IDs they cannot place. The random part is fresh for each
+    /// session, so the ID does not follow the user from one run to the next.
     fn generate_peer_id() -> Vec<u8> {
-        let mut peer_id = vec![0u8; 20];
+        let mut peer_id = Self::peer_id_prefix();
         let mut rng = rand::rng();
-        for x in peer_id.iter_mut() {
-            *x = rng.random::<u8>();
+        while peer_id.len() < 20 {
+            peer_id.push(rng.sample(Alphanumeric));
         }
         peer_id
+    }
+
+    /// The `-XR` + four version characters + `-` client prefix of the peer ID.
+    ///
+    /// Each of major, minor and patch takes one character, `0`-`9` then
+    /// `A`-`Z` past 9, as in libtorrent; the fourth is always `0`.
+    fn peer_id_prefix() -> Vec<u8> {
+        let version_char = |part: Option<&str>| -> u8 {
+            match part.and_then(|p| p.parse::<u32>().ok()) {
+                Some(n @ 0..=9) => b'0' + n as u8,
+                Some(n @ 10..=35) => b'A' + (n - 10) as u8,
+                _ => b'0',
+            }
+        };
+        let mut parts = env!("CARGO_PKG_VERSION").split('.');
+        let mut prefix = b"-XR".to_vec();
+        for _ in 0..3 {
+            prefix.push(version_char(parts.next()));
+        }
+        prefix.extend_from_slice(b"0-");
+        prefix
     }
 
     /// Returns the suggested filename from the torrent metadata.
