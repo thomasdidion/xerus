@@ -24,29 +24,29 @@ Options:
 
 ## Example
 
-Try to download an official Debian ISO image:
+Try to download an official Arch Linux ISO image:
 
 ```
-$> xerus debian-13.2.0-amd64-netinst.iso.torrent
-Downloading "debian-13.2.0-amd64-netinst.iso" (3136 pieces)
-Saved in "debian-13.2.0-amd64-netinst.iso".
+$> xerus archlinux-2026.11.01-x86_64.iso.torrent
+Downloading "archlinux-2026.11.01-x86_64.iso" (2514 pieces)
+Saved in "archlinux-2026.11.01-x86_64.iso".
 ```
 
 And verify the checksum matches that expected from the checksum file:
 
 ```
-$> sha512sum -c SHA512SUM | grep debian-13.2.0-amd64-netinst.iso
-debian-13.2.0-amd64-netinst.iso: OK
+$> sha256sum -c SHA256SUM
+archlinux-2026.11.01-x86_64.iso: OK
 ```
 
 Download from a magnet link:
 
 ```
-$> xerus "$(cat big-buck-bunny.magnet)"
-Fetching metadata from 32 peers...
-Metadata received (21307 bytes)
-Downloading "Big Buck Bunny" (1055 pieces)
-Saved in "Big Buck Bunny".
+$> xerus "$(cat archlinux-2026.11.01-x86_64.iso.magnet)"
+Fetching metadata from 20 peers...
+Metadata received (50379 bytes)
+Downloading "archlinux-2026.11.01-x86_64.iso" (2514 pieces)
+Saved in "archlinux-2026.11.01-x86_64.iso".
 ```
 
 ## Installation
