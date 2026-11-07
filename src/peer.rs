@@ -26,7 +26,7 @@
 //! - IPv4 address
 //! - Port number for connection
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use byteorder::{BigEndian, ReadBytesExt};
 
 use std::io::Cursor;

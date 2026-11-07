@@ -45,7 +45,7 @@ use std::fs::File;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::Parser;
 use torrent::*;
 
@@ -269,6 +269,9 @@ fn confirm_overwrite(name: &str) -> Result<bool> {
 fn main() {
     // Initialize logger
     pretty_env_logger::init_timed();
+
+    // Use ring for TLS: reqwest is built without a crypto provider
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Parse arguments
     let args = Args::parse();

@@ -56,7 +56,7 @@ use crate::message::*;
 use crate::peer::*;
 use crate::piece::*;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use serde::{Deserialize, Serialize};
 use serde_bencode::{de, ser};

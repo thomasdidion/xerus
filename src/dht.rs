@@ -35,10 +35,10 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use boring::sha::Sha1;
 use byteorder::{BigEndian, ByteOrder};
-use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
-use rand::RngCore;
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use rand::Rng;
+use sha1::{Digest, Sha1};
 
 // Kademlia replication factor: max nodes per bucket and per response
 const K: usize = 20;
@@ -785,9 +785,7 @@ impl TokenStore {
         data[..8].copy_from_slice(secret);
         data[8..12].copy_from_slice(&addr.ip().octets());
         BigEndian::write_u16(&mut data[12..], addr.port());
-        let mut h = Sha1::new();
-        h.update(&data);
-        h.finish().to_vec()
+        Sha1::digest(data).to_vec()
     }
 }
 

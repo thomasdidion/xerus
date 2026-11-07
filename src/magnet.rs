@@ -23,12 +23,12 @@
 use crate::client::*;
 use crate::peer::*;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use crossbeam_channel::unbounded;
 use url::Url;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 // Maximum number of concurrent peer connections for metadata fetching

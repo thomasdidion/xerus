@@ -37,11 +37,11 @@ use crate::message::*;
 use crate::peer::*;
 use crate::piece::*;
 
-use anyhow::{anyhow, Result};
-use boring::sha::Sha1;
+use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use std::sync::atomic::Ordering;
+use sha1::{Digest, Sha1};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -515,15 +515,8 @@ impl Worker {
     /// * `piece_work` - A piece to download.
     ///
     fn verify_piece_integrity(&self, piece_work: &mut PieceWork) -> Result<()> {
-        // Hash piece data
-        let mut hasher = Sha1::new();
-        hasher.update(&piece_work.data);
-
-        // Read hash digest
-        let hash = hasher.finish().to_vec();
-
-        // Compare hashes
-        if hash != piece_work.hash {
+        // Hash the piece and compare it to the one from the torrent file
+        if Sha1::digest(&piece_work.data).as_slice() != piece_work.hash.as_slice() {
             return Err(anyhow!(
                 "could not verify integrity of piece downloaded from peer"
             ));

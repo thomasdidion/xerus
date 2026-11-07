@@ -35,16 +35,16 @@ use crate::piece::*;
 use crate::tracker;
 use crate::worker::*;
 
-use anyhow::{anyhow, Result};
-use boring::sha::Sha1;
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use anyhow::{Result, anyhow};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use indicatif::{ProgressBar, ProgressStyle};
+use rand::RngExt;
 use rand::distr::Alphanumeric;
 use rand::seq::SliceRandom;
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_bencode::{de, ser};
 use serde_bytes::ByteBuf;
+use sha1::{Digest, Sha1};
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -52,8 +52,8 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -217,11 +217,7 @@ impl BencodeInfo {
         let buf: Vec<u8> = ser::to_bytes::<BencodeInfo>(self)?;
 
         // Hash bencoded informations
-        let mut hasher = Sha1::new();
-        hasher.update(&buf);
-
-        // Read hash digest
-        let hash = hasher.finish().to_vec();
+        let hash = Sha1::digest(&buf).to_vec();
 
         Ok(hash)
     }
@@ -555,9 +551,7 @@ impl Torrent {
                 if existing.read_exact(&mut piece_buf[..plen]).is_err() {
                     break;
                 }
-                let mut hasher = Sha1::new();
-                hasher.update(&piece_buf[..plen]);
-                if hasher.finish().to_vec() == *piece_hash {
+                if Sha1::digest(&piece_buf[..plen]).as_slice() == piece_hash.as_slice() {
                     state.mark_completed(i as u32);
                     resumed += 1;
                 }
@@ -804,11 +798,7 @@ impl Torrent {
             .metadata()
             .map(|meta| meta.len() == length)
             .unwrap_or(false);
-        if valid {
-            Some(file)
-        } else {
-            None
-        }
+        if valid { Some(file) } else { None }
     }
 
     /// Send every piece that has not been received yet to the work channel again,
