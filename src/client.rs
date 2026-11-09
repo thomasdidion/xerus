@@ -1168,9 +1168,7 @@ impl Client {
     ///
     /// Returns an error if:
     /// - Message payload is too short (< 8 bytes)
-    /// - Piece index doesn't match expected piece
-    /// - Block offset exceeds piece boundaries
-    /// - Block size is invalid
+    /// - Block offset or size doesn't line up with a block of the piece
     ///
     /// # Data Integrity
     ///
@@ -1179,7 +1177,9 @@ impl Client {
     ///
     /// # Returns
     ///
-    /// The number of block bytes stored into the piece buffer.
+    /// The number of block bytes newly stored into the piece buffer: 0 for a
+    /// block already held, or one left over from an earlier piece on this
+    /// connection, which no request of ours could cancel in time.
     pub fn read_piece(&mut self, message: Message, piece_work: &mut PieceWork) -> Result<u32> {
         info!("Receive MESSAGE_PIECE from peer {:?}", self.peer.id);
 
@@ -1195,9 +1195,10 @@ impl Client {
         let mut payload_cursor = Cursor::new(&payload[0..4]);
         let index = payload_cursor.read_u32::<BigEndian>()?;
 
-        // Check if piece index is valid
+        // Requests are never cancelled, so a block for a piece this connection
+        // already moved on from can still arrive
         if index != piece_work.index {
-            return Err(anyhow!("received invalid piece from peer"));
+            return Ok(0);
         }
 
         // Get byte offset within piece
@@ -1205,44 +1206,20 @@ impl Client {
         let begin: u32 = payload_cursor.read_u32::<BigEndian>()?;
 
         // Get piece block
-        let block: Vec<u8> = payload[8..].to_vec();
-        let block_len: u32 = block.len() as u32;
-
-        // Check if byte offset is valid: both values are the peer's, so the
-        // sum must not wrap past the check
-        if begin
-            .checked_add(block_len)
-            .is_none_or(|end| end > piece_work.length)
-        {
-            return Err(anyhow!(
-                "received invalid byte offset within piece from peer"
-            ));
-        }
-
-        // A block we did not ask for: counting it would underflow the counter
-        if piece_work.requests == 0 {
-            return Err(anyhow!("received an unrequested block from peer"));
-        }
+        let block = &payload[8..];
 
         info!(
             "Download piece {:?} [{:?}:{:?}] from peer {:?}",
             index,
             begin,
-            begin + block_len,
+            u64::from(begin) + block.len() as u64,
             self.peer.id
         );
 
-        // Add block to piece data
-        let begin = begin as usize;
-        piece_work.buffer()[begin..begin + block.len()].copy_from_slice(&block);
-
-        // Update downloaded data counter
-        piece_work.downloaded += block_len;
-
-        // Update requests counter
-        piece_work.requests -= 1;
-
-        Ok(block_len)
+        // Both values are the peer's: the piece checks them against its blocks
+        piece_work
+            .store_block(begin, block)
+            .ok_or_else(|| anyhow!("received an invalid block from peer"))
     }
 
     /// Attempts to reconnect to the peer after a connection failure.

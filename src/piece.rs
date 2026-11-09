@@ -17,15 +17,19 @@
 //!
 //! ## Download State Tracking
 //!
-//! PieceWork maintains counters for:
-//! - Number of block requests sent
-//! - Total bytes requested vs downloaded
+//! PieceWork maintains:
+//! - Which blocks have been received, and the next one to request
+//! - Number of block requests outstanding
+//! - Total bytes downloaded
 //! - Piece data buffer for assembly
 //!
 //! DownloadState holds what the download loop and every worker share: the
 //! endgame flag, the received-bytes counter and which pieces are done.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Size of the blocks a piece is requested in.
+pub const BLOCK_SIZE_MAX: u32 = 16384;
 
 /// Tracks the download progress and state of a single piece.
 ///
@@ -41,10 +45,12 @@ pub struct PieceWork {
     pub length: u32,
     /// Buffer holding the downloaded blocks, allocated when the piece is claimed
     pub data: Vec<u8>,
-    /// Number of block requests sent for this piece
+    /// Which blocks have arrived, allocated when an attempt starts
+    received: Vec<bool>,
+    /// Block the next request looks from
+    next_block: usize,
+    /// Number of block requests outstanding for this piece
     pub requests: u32,
-    /// Total bytes requested from peers
-    pub requested: u32,
     /// Total bytes successfully downloaded and stored
     pub downloaded: u32,
     /// Number of times this piece was re-enqueued during the endgame due to
@@ -87,32 +93,89 @@ impl PieceWork {
             hash,
             length,
             data: Vec::new(),
+            received: Vec::new(),
+            next_block: 0,
             requests: 0,
-            requested: 0,
             downloaded: 0,
             bounces: 0,
         }
     }
 
-    /// Start a download attempt from a clean piece.
+    /// Return to a clean piece, dropping every block received.
     ///
-    /// The block buffer is released here and allocated again by
-    /// [`buffer`](Self::buffer), so a piece waiting in the work queue, or
-    /// bouncing between peers, holds no memory of its own. The bounce count is
-    /// kept, as it spans every peer the piece goes through.
+    /// The block buffer is released here and allocated again when a block
+    /// arrives, so a piece waiting in the work queue, or bouncing between
+    /// peers, holds no memory of its own. The bounce count is kept, as it
+    /// spans every peer the piece goes through.
     pub fn reset(&mut self) {
         self.requests = 0;
-        self.requested = 0;
         self.downloaded = 0;
         self.data = Vec::new();
+        self.received = Vec::new();
+        self.next_block = 0;
     }
 
-    /// Buffer for the downloaded blocks, allocated on first use.
-    pub fn buffer(&mut self) -> &mut [u8] {
+    /// Set up a download attempt, with no blocks received.
+    pub fn start_attempt(&mut self) {
+        self.reset();
+        self.received = vec![false; self.length.div_ceil(BLOCK_SIZE_MAX) as usize];
+    }
+
+    /// Claim the next block to request, as its offset and length.
+    ///
+    /// Returns `None` when every block is requested or received.
+    pub fn next_request(&mut self) -> Option<(u32, u32)> {
+        let skipped = self.received[self.next_block..]
+            .iter()
+            .position(|got| !got)?;
+        let slot = self.next_block + skipped;
+        self.next_block = slot + 1;
+        self.requests += 1;
+        let begin = slot as u32 * BLOCK_SIZE_MAX;
+        Some((begin, BLOCK_SIZE_MAX.min(self.length - begin)))
+    }
+
+    /// Give up on the outstanding requests, so they are asked for again.
+    ///
+    /// A peer may drop what it had queued when it chokes us, and nothing else
+    /// would ever tell us those blocks are not coming.
+    pub fn release_requests(&mut self) {
+        self.next_block = 0;
+        self.requests = 0;
+    }
+
+    /// Store a block received from a peer.
+    ///
+    /// A block that was released and arrives after all is still taken: the
+    /// final hash vouches for it.
+    ///
+    /// Returns the bytes newly stored, 0 for a block already held, or `None`
+    /// when it does not line up with a block of this piece.
+    pub fn store_block(&mut self, begin: u32, block: &[u8]) -> Option<u32> {
+        if !begin.is_multiple_of(BLOCK_SIZE_MAX) {
+            return None;
+        }
+        let slot = (begin / BLOCK_SIZE_MAX) as usize;
+        let already_held = *self.received.get(slot)?;
+        let block_len = BLOCK_SIZE_MAX.min(self.length - begin);
+        if block.len() != block_len as usize {
+            return None;
+        }
+        if already_held {
+            return Some(0);
+        }
+        // A released request can still deliver, with nothing left to count
+        // it against
+        self.requests = self.requests.saturating_sub(1);
+
         if self.data.len() != self.length as usize {
             self.data = vec![0; self.length as usize];
         }
-        &mut self.data
+        let start = begin as usize;
+        self.data[start..start + block.len()].copy_from_slice(block);
+        self.received[slot] = true;
+        self.downloaded += block_len;
+        Some(block_len)
     }
 }
 

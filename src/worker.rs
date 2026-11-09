@@ -75,9 +75,6 @@ const MAX_CORRUPT_PIECES: u32 = 3;
 // download has finished
 const WORK_POLL: Duration = Duration::from_secs(1);
 
-// Standard block size for piece downloads (16KB)
-const BLOCK_SIZE_MAX: u32 = 16384;
-
 /// Manages downloading from a single BitTorrent peer.
 ///
 /// Each worker runs in its own thread and handles the complete download lifecycle
@@ -336,6 +333,7 @@ impl Worker {
                     "Download failed for piece {}, re-enqueuing",
                     piece_work.index
                 );
+                piece_work.reset();
                 if self.work_chan.0.send(piece_work).is_err() {
                     error!("Error: could not send piece to channel");
                     return false;
@@ -372,6 +370,7 @@ impl Worker {
 
             // Verify piece integrity
             if self.verify_piece_integrity(&mut piece_work).is_err() {
+                piece_work.reset();
                 // Resend piece to work channel
                 if self.work_chan.0.send(piece_work).is_err() {
                     error!("Error: could not send piece to channel");
@@ -425,10 +424,7 @@ impl Worker {
         };
         client.set_connection_timeout(timeout)?;
 
-        // Start the attempt from a clean piece: the block buffer is dropped, and
-        // allocated again when the first block arrives, so a piece in the
-        // queue or bouncing between peers costs no memory
-        piece_work.reset();
+        piece_work.start_attempt();
 
         // Track when real piece data last arrived, to shed unproductive peers
         let no_data_timeout = if endgame {
@@ -451,24 +447,13 @@ impl Worker {
             }
             // If client is unchoked by peer
             if !client.is_choked() {
-                while piece_work.requests < NB_REQUESTS_MAX
-                    && piece_work.requested < piece_work.length
-                {
-                    // Get block size to request
-                    let mut block_size = BLOCK_SIZE_MAX;
-                    let remaining = piece_work.length - piece_work.requested;
-                    if remaining < BLOCK_SIZE_MAX {
-                        block_size = remaining;
-                    }
+                while piece_work.requests < NB_REQUESTS_MAX {
+                    let Some((begin, block_size)) = piece_work.next_request() else {
+                        break;
+                    };
 
                     // Send request for a block
-                    client.send_request(piece_work.index, piece_work.requested, block_size)?;
-
-                    // Update number of requests sent
-                    piece_work.requests += 1;
-
-                    // Update size of requested data
-                    piece_work.requested += block_size;
+                    client.send_request(piece_work.index, begin, block_size)?;
                 }
             }
 
@@ -479,6 +464,7 @@ impl Worker {
             match message.id {
                 MESSAGE_CHOKE => {
                     client.read_choke();
+                    piece_work.release_requests();
                     warn!("Peer choked us, waiting for unchoke...");
                 }
                 MESSAGE_UNCHOKE => {
@@ -488,12 +474,15 @@ impl Worker {
                 MESSAGE_HAVE => client.read_have(message)?,
                 MESSAGE_PIECE => {
                     let received = client.read_piece(message, piece_work)?;
-                    // Block data arrived; report it to the download loop
-                    self.state
-                        .received_bytes
-                        .fetch_add(u64::from(received), Ordering::Relaxed);
-                    // Real block data arrived; reset the liveness timer
-                    last_progress = Instant::now();
+                    // Duplicates and leftovers say nothing about this attempt
+                    if received > 0 {
+                        // Block data arrived; report it to the download loop
+                        self.state
+                            .received_bytes
+                            .fetch_add(u64::from(received), Ordering::Relaxed);
+                        // Real block data arrived; reset the liveness timer
+                        last_progress = Instant::now();
+                    }
                 }
                 MESSAGE_KEEPALIVE => {
                     // Handle keep-alive message
