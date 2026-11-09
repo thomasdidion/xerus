@@ -14,7 +14,7 @@
 //! 1. **Connection**: Establish TCP connection and perform BitTorrent handshake
 //! 2. **Bitfield Exchange**: Learn which pieces the peer has
 //! 3. **Choke Management**: Handle choke/unchoke states for flow control
-//! 4. **Piece Requests**: Request blocks in parallel (up to 5 concurrent requests)
+//! 4. **Piece Requests**: Request blocks in parallel (up to 32 concurrent requests)
 //! 5. **Data Assembly**: Collect blocks into complete pieces
 //! 6. **Verification**: SHA-1 hash verification against torrent metadata
 //! 7. **Result Reporting**: Send completed pieces back via channel
@@ -46,8 +46,8 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-// Maximum number of concurrent block requests per peer
-const NB_REQUESTS_MAX: u32 = 5;
+// Block requests kept outstanding with a peer
+const NB_REQUESTS_MAX: u32 = 32;
 // Maximum number of handshake/bitfield retry attempts
 const MAX_RETRIES: u32 = 3;
 // Delay between retry attempts in seconds
