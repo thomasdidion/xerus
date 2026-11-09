@@ -27,9 +27,6 @@
 //! - **Worker threads**: Each handles communication with one peer
 //! - **Channels**: Coordinate piece work distribution and result collection
 
-#[macro_use]
-extern crate log;
-
 mod client;
 mod dht;
 mod handshake;

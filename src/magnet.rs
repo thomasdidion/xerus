@@ -25,6 +25,7 @@ use crate::peer::*;
 
 use anyhow::{Result, anyhow};
 use crossbeam_channel::unbounded;
+use log::{debug, info};
 use url::Url;
 
 use std::sync::Arc;

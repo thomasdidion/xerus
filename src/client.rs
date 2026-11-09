@@ -58,6 +58,7 @@ use crate::piece::*;
 
 use anyhow::{Result, anyhow};
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
+use log::info;
 use serde::{Deserialize, Serialize};
 use serde_bencode::{de, ser};
 use std::collections::HashMap;

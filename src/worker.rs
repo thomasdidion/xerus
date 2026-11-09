@@ -38,6 +38,7 @@ use crate::piece::*;
 
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use log::{debug, error, info, warn};
 use sha1::{Digest, Sha1};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

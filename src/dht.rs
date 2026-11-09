@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use byteorder::{BigEndian, ByteOrder};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use log::{debug, info, warn};
 use rand::Rng;
 use sha1::{Digest, Sha1};
 

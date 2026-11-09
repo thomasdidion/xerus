@@ -38,6 +38,7 @@ use crate::worker::*;
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use indicatif::{ProgressBar, ProgressStyle};
+use log::{info, warn};
 use rand::RngExt;
 use rand::distr::Alphanumeric;
 use rand::seq::SliceRandom;
