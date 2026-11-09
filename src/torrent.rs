@@ -36,7 +36,7 @@ use crate::tracker;
 use crate::worker::*;
 
 use anyhow::{Result, anyhow};
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::RngExt;
 use rand::distr::Alphanumeric;
@@ -55,7 +55,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Default port for BitTorrent client connections
 const PORT: u16 = 6881;
@@ -71,6 +71,9 @@ const MAX_CONSECUTIVE_STALLS: u32 = 3;
 // Consecutive 60s windows with no completed piece before a download is given up
 // on: data can keep trickling in from attempts that never finish
 const MAX_PIECE_STALLS: u32 = 10;
+// How often the DHT is asked for new peers: the swarm a long download started
+// with thins out without any window ever going silent
+const PEER_REFILL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 // Size of SHA-1 hash in bytes
 const SHA1_HASH_SIZE: usize = 20;
 // Largest piece length accepted; real torrents stay at or below 16 MiB
@@ -607,8 +610,9 @@ impl Torrent {
             .take(started)
             .map(|peer| (peer.ip, peer.port))
             .collect();
-        // Identifier handed to the peer of the next worker started
-        let mut next_peer_id = self.peers.len() as u32;
+        // Lookup running in the background, and when the last one started
+        let mut peer_lookup: Option<Receiver<Vec<Peer>>> = None;
+        let mut last_peer_lookup = Instant::now();
 
         // Create progress bar
         let pb = ProgressBar::new(self.length);
@@ -648,6 +652,34 @@ impl Torrent {
         // Windows in a row without a completed piece, the other way a download stalls
         let mut piece_stalls: u32 = 0;
         while nb_pieces_downloaded < self.pieces_hashes.len() {
+            // Keep the swarm topped up. The lookup takes seconds, and piece
+            // results would pile up in memory if this loop waited for it
+            if let Some(lookup) = &peer_lookup {
+                match lookup.try_recv() {
+                    Ok(candidates) => {
+                        peer_lookup = None;
+                        let added = self.refill_workers(
+                            candidates,
+                            &mut known_peers,
+                            &mut workers,
+                            &work_chan,
+                            &result_chan,
+                            &state,
+                        );
+                        if added > 0 {
+                            info!("{} new peer(s) from DHT", added);
+                        }
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => peer_lookup = None,
+                }
+            } else if last_peer_lookup.elapsed() >= PEER_REFILL_INTERVAL {
+                last_peer_lookup = Instant::now();
+                if Self::has_worker_room(&mut workers) {
+                    peer_lookup = self.spawn_peer_lookup();
+                }
+            }
+
             // Activate endgame when few pieces remain
             let remaining = self.pieces_hashes.len() - nb_pieces_downloaded;
             if remaining <= ENDGAME_PIECES && !state.endgame.load(Ordering::Relaxed) {
@@ -700,15 +732,24 @@ impl Torrent {
                         continue;
                     }
                     // The peers in hand may be spent: ask the swarm for
-                    // others before the session gives up on it
-                    let added = self.refill_workers(
-                        &mut known_peers,
-                        &mut next_peer_id,
-                        &mut workers,
-                        &work_chan,
-                        &result_chan,
-                        &state,
-                    );
+                    // others before the session gives up on it. A second
+                    // lookup would cancel one already running, and with no
+                    // data arriving there is nothing to fall behind on
+                    let added = if peer_lookup.is_none() && Self::has_worker_room(&mut workers) {
+                        last_peer_lookup = Instant::now();
+                        let candidates =
+                            dht::merge_dht_peers(vec![], self.dht.as_deref(), &self.info_hash);
+                        self.refill_workers(
+                            candidates,
+                            &mut known_peers,
+                            &mut workers,
+                            &work_chan,
+                            &result_chan,
+                            &state,
+                        )
+                    } else {
+                        0
+                    };
                     if added > 0 {
                         info!(
                             "No data in {}s: {} new peer(s) from DHT",
@@ -871,21 +912,45 @@ impl Torrent {
         nb_spawned
     }
 
-    /// Start a worker for swarm peers this session is not using yet, as far
-    /// as `MAX_WORKERS` leaves room.
+    /// Whether another worker can start, forgetting the ones that exited.
+    fn has_worker_room(workers: &mut Vec<JoinHandle<()>>) -> bool {
+        workers.retain(|handle| !handle.is_finished());
+        workers.len() < MAX_WORKERS
+    }
+
+    /// Ask the DHT for peers on a thread of its own.
+    ///
+    /// Returns where the peers will arrive, or `None` without a DHT.
+    fn spawn_peer_lookup(&self) -> Option<Receiver<Vec<Peer>>> {
+        let handle = Arc::clone(self.dht.as_ref()?);
+        let info_hash = self.info_hash.clone();
+        let (tx, rx) = bounded(1);
+        thread::Builder::new()
+            .name("dht-lookup".to_string())
+            .spawn(move || {
+                // The download may be over by now, with nobody left to tell
+                let _ = tx.send(dht::merge_dht_peers(vec![], Some(&handle), &info_hash));
+            })
+            .inspect_err(|e| warn!("Could not start a DHT lookup: {}", e))
+            .ok()?;
+        Some(rx)
+    }
+
+    /// Start a worker for the `candidates` this session is not using yet, as
+    /// far as `MAX_WORKERS` leaves room.
     ///
     /// # Arguments
     ///
+    /// * `candidates` - Peers found in the swarm.
     /// * `known` - Peers already carrying a worker, by address.
-    /// * `next_peer_id` - Identifier handed to the next peer picked up.
     /// * `workers` - Handles of the workers started so far.
     /// * `work_chan` - Channel the new workers take their work from.
     /// * `result_chan` - Channel the new workers report finished pieces on.
     /// * `state` - Download state shared with the workers.
     fn refill_workers(
         &self,
+        candidates: Vec<Peer>,
         known: &mut HashSet<(Ipv4Addr, u16)>,
-        next_peer_id: &mut u32,
         workers: &mut Vec<JoinHandle<()>>,
         work_chan: &(Sender<PieceWork>, Receiver<PieceWork>),
         result_chan: &(Sender<PieceResult>, Receiver<PieceResult>),
@@ -893,16 +958,10 @@ impl Torrent {
     ) -> usize {
         workers.retain(|handle| !handle.is_finished());
         let room = MAX_WORKERS.saturating_sub(workers.len());
-        if room == 0 {
-            return 0;
-        }
-
-        // The peers held may have gone quiet while the swarm still serves
-        let candidates = dht::merge_dht_peers(vec![], self.dht.as_deref(), &self.info_hash);
-        let mut fresh: Vec<Peer> = Vec::new();
 
         // Only peers that get a worker count as known, so the rest stay
         // eligible for a later refill
+        let mut fresh: Vec<Peer> = Vec::new();
         for mut peer in candidates {
             if fresh.len() >= room {
                 break;
@@ -910,8 +969,8 @@ impl Torrent {
             if !known.insert((peer.ip, peer.port)) {
                 continue;
             }
-            peer.id = *next_peer_id;
-            *next_peer_id += 1;
+            // The ID only tells peers apart in the logs
+            peer.id = known.len() as u32;
             fresh.push(peer);
         }
 
