@@ -22,7 +22,6 @@
 //! ## Error Handling
 //!
 //! - Connection timeouts and automatic reconnection
-//! - Retry logic for handshake and bitfield reading
 //! - Graceful handling of choked peers
 //! - Piece verification failures trigger redownload
 //!
@@ -48,9 +47,7 @@ use std::time::Instant;
 
 // Block requests kept outstanding with a peer
 const NB_REQUESTS_MAX: u32 = 32;
-// Maximum number of handshake/bitfield retry attempts
-const MAX_RETRIES: u32 = 3;
-// Delay between retry attempts in seconds
+// Delay before dialing a peer again, in seconds
 const RETRY_DELAY_SECS: u64 = 5;
 // Read/write timeout for piece downloads in seconds
 const DOWNLOAD_TIMEOUT_SECS: u64 = 30;
@@ -175,74 +172,21 @@ impl Worker {
     ///
     /// # Returns
     ///
-    /// Returns `true` when the peer is ready to be asked for pieces.
+    /// Returns `true` when the peer is ready to be asked for pieces. A failure
+    /// is not retried here: `start_download` dials the peer again.
     fn connect(&self, client: &mut Client) -> bool {
         // Store peer id for logging
         let pid = self.peer.id;
 
-        // Handshake with peer with retry logic
-        let mut retry_count = 0;
-
         debug!("Attempting to connect to peer {:?}", pid);
-        while retry_count < MAX_RETRIES {
-            match client.handshake_with_peer() {
-                Ok(_) => {
-                    debug!("Successfully connected to peer {:?}", pid);
-                    break; // Success, exit retry loop
-                }
-                Err(e) => {
-                    retry_count += 1;
-                    if retry_count < MAX_RETRIES {
-                        debug!(
-                            "Handshake failed (attempt {}/{}), retrying in {} seconds: {}",
-                            retry_count, MAX_RETRIES, RETRY_DELAY_SECS, e
-                        );
-                        thread::sleep(Duration::from_secs(RETRY_DELAY_SECS));
-
-                        // Try to reconnect before retrying
-                        if let Err(connect_err) = client.reconnect() {
-                            debug!("Reconnection failed: {}", connect_err);
-                            continue;
-                        }
-                    } else {
-                        debug!(
-                            "Max handshake retries ({}) exceeded for peer {:?}: {}",
-                            MAX_RETRIES, pid, e
-                        );
-                        return false;
-                    }
-                }
-            }
+        if let Err(e) = client.handshake_with_peer() {
+            debug!("Handshake failed with peer {:?}: {}", pid, e);
+            return false;
         }
 
-        // Read bitfield from peer with retry logic
-        let mut retry_count = 0;
-        while retry_count < MAX_RETRIES {
-            match client.read_bitfield() {
-                Ok(_) => break, // Success, exit retry loop
-                Err(e) => {
-                    retry_count += 1;
-                    if retry_count < MAX_RETRIES {
-                        debug!(
-                            "Reading bitfield failed (attempt {}/{}), retrying in {} seconds: {}",
-                            retry_count, MAX_RETRIES, RETRY_DELAY_SECS, e
-                        );
-                        thread::sleep(Duration::from_secs(RETRY_DELAY_SECS));
-
-                        // Try to reconnect before retrying
-                        if let Err(connect_err) = client.reconnect() {
-                            debug!("Reconnection failed: {}", connect_err);
-                            continue;
-                        }
-                    } else {
-                        debug!(
-                            "Max bitfield read retries ({}) exceeded for peer {:?}: {}",
-                            MAX_RETRIES, pid, e
-                        );
-                        return false;
-                    }
-                }
-            }
+        if let Err(e) = client.read_bitfield() {
+            debug!("Reading bitfield failed from peer {:?}: {}", pid, e);
+            return false;
         }
 
         // Send unchoke
