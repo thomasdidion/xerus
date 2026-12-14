@@ -111,6 +111,8 @@ pub struct FileInfo {
     pub offset: u64,
     /// Path components for this file (e.g., ["dir", "subdir", "file.txt"])
     pub path: Vec<String>,
+    /// Whether the file is a BEP 47 virtual padding file (all-zero bytes, never written to disk)
+    pub pad: bool,
     /// Whether the file is part of the download
     pub selected: bool,
 }
@@ -554,17 +556,49 @@ fn piece_segments(slots: &[FileSlot], start: u64, end: u64) -> Vec<Segment> {
     segments
 }
 
-/// Whether `segments` cover `[start, end)` without a gap: a piece reaching into
-/// an unselected file is only partly covered.
-fn fully_covered(slots: &[FileSlot], segments: &[Segment], start: u64, end: u64) -> bool {
-    let mut cursor = start;
-    for segment in segments {
-        if slots[segment.slot].offset + segment.local != cursor {
+/// Whether `[start, end)` falls entirely inside BEP 47 padding files (which
+/// are always zero bytes and never stored on disk).
+fn covered_by_pads(files: &[FileInfo], mut start: u64, end: u64) -> bool {
+    if start >= end {
+        return true;
+    }
+    let first = files.partition_point(|file| file.offset + file.length <= start);
+    for file in &files[first..] {
+        if file.offset >= end {
+            break;
+        }
+        if file.length == 0 {
+            continue;
+        }
+        if !file.pad || file.offset > start {
             return false;
         }
-        cursor += segment.length;
+        start = end.min(file.offset + file.length);
+        if start >= end {
+            return true;
+        }
     }
-    cursor == end
+    false
+}
+
+/// Whether `segments` (plus any BEP 47 padding gaps) cover `[start, end)`:
+/// a piece reaching into an unselected real file is only partly covered.
+fn fully_covered(
+    slots: &[FileSlot],
+    files: &[FileInfo],
+    segments: &[Segment],
+    start: u64,
+    end: u64,
+) -> bool {
+    let mut cursor = start;
+    for segment in segments {
+        let seg_start = slots[segment.slot].offset + segment.local;
+        if seg_start > cursor && !covered_by_pads(files, cursor, seg_start) {
+            return false;
+        }
+        cursor = seg_start + segment.length;
+    }
+    cursor == end || covered_by_pads(files, cursor, end)
 }
 
 /// Read a piece into `buffer` out of the files holding it, reusing cached
@@ -576,6 +610,8 @@ fn read_piece(
     start: u64,
     buffer: &mut [u8],
 ) -> bool {
+    // Zero-fill so BEP 47 padding regions within a reused buffer hold zeros
+    buffer.fill(0);
     for segment in segments {
         let slot = &slots[segment.slot];
         let handle = &mut handles[segment.slot];
@@ -667,6 +703,9 @@ struct BencodeFile {
     length: u64,
     // Path components for this file
     path: Vec<String>,
+    // BEP 47 file attributes ('p' marks a virtual padding file)
+    #[serde(default)]
+    attr: String,
 }
 
 /// BencodeInfo structure.
@@ -740,11 +779,13 @@ impl BencodeInfo {
             let next_offset = offset
                 .checked_add(f.length)
                 .ok_or_else(|| anyhow!("torrent file sizes overflow"))?;
+            let pad = f.attr.contains('p');
             list.push(FileInfo {
                 length: f.length,
                 offset,
                 path: f.path.clone(),
-                selected: true,
+                pad,
+                selected: !pad,
             });
             offset = next_offset;
         }
@@ -881,19 +922,26 @@ impl Torrent {
             return Ok(());
         }
 
+        let real_indices: Vec<usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| !file.pad)
+            .map(|(index, _)| index)
+            .collect();
         for file in &mut self.files {
             file.selected = false;
         }
         for pattern in patterns {
             let mut matched = 0;
             if is_index_pattern(pattern) {
-                for index in parse_index_pattern(pattern, self.files.len())? {
-                    self.files[index].selected = true;
+                for index in parse_index_pattern(pattern, real_indices.len())? {
+                    self.files[real_indices[index]].selected = true;
                     matched += 1;
                 }
             } else {
                 let pattern = pattern.to_lowercase();
-                for file in &mut self.files {
+                for file in self.files.iter_mut().filter(|file| !file.pad) {
                     let path = file.display_path().to_lowercase();
                     let name = file
                         .path
@@ -1712,7 +1760,7 @@ impl Torrent {
                 let segments = piece_segments(slots, start, end);
                 // A piece reaching into an unselected file cannot be checked from
                 // what is on disk: it is fetched again
-                if !fully_covered(slots, &segments, start, end) {
+                if !fully_covered(slots, &self.files, &segments, start, end) {
                     continue;
                 }
                 // If an overlapping neighbour has no file on disk yet, the piece
@@ -1783,7 +1831,7 @@ impl Torrent {
         }
 
         let mut slots = Vec::new();
-        for file in self.files.iter().filter(|file| file.selected) {
+        for file in self.files.iter().filter(|file| file.selected && !file.pad) {
             let final_path = file_path_within(&self.destination, &file.path)?;
             slots.push(FileSlot::new(final_path, file.offset, file.length));
         }
@@ -1819,7 +1867,7 @@ impl Torrent {
         }
         self.files
             .iter()
-            .filter(|file| file.selected)
+            .filter(|file| file.selected && !file.pad)
             .map(|file| file_path_within(&self.destination, &file.path))
             .collect()
     }
@@ -1946,6 +1994,7 @@ impl Torrent {
                 path: file.path.clone(),
                 offset: file.offset,
                 length: file.length,
+                pad: file.pad,
             })
             .collect();
         let context = Arc::new(WebSeedContext {
@@ -2094,6 +2143,11 @@ impl Torrent {
     fn check_paths(&self) -> Result<()> {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for file_info in &self.files {
+            // BEP 47 padding files are never written to disk and legitimately
+            // share paths like `.pad/<size>` across multiple entries
+            if file_info.pad {
+                continue;
+            }
             let mut relative = PathBuf::new();
             for component in &file_info.path {
                 let safe = safe_component(component).ok_or_else(|| {

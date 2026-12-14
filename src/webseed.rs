@@ -56,6 +56,8 @@ pub struct WebSeedFile {
     pub offset: u64,
     /// Size of this file in bytes
     pub length: u64,
+    /// Whether this entry is a BEP 47 virtual padding file (all zero bytes)
+    pub pad: bool,
 }
 
 /// What a web seed thread needs to know about the torrent.
@@ -205,6 +207,12 @@ fn fetch_piece(
             let start = piece_offset.max(file.offset);
             let end = piece_end.min(file.offset + file.length);
             if start >= end {
+                continue;
+            }
+            // BEP 47 padding files are virtual zero bytes, never fetched over HTTP
+            if file.pad {
+                let pad_len = usize::try_from(end - start)?;
+                data.resize(data.len() + pad_len, 0);
                 continue;
             }
             // The name is the directory the files sit under, so a base that does

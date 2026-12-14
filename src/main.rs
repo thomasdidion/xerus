@@ -181,7 +181,7 @@ fn destination_path(torrent: &Torrent, output: Option<&str>) -> PathBuf {
 /// * `show_selection` - Whether to mark the selected files with a leading `*`.
 fn print_files(torrent: &Torrent, show_selection: bool) {
     if torrent.is_multi_file() {
-        for (index, file) in torrent.files().iter().enumerate() {
+        for (index, file) in torrent.files().iter().filter(|file| !file.pad).enumerate() {
             let prefix = if show_selection && file.selected {
                 "*"
             } else {

@@ -65,6 +65,7 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
     }
 
     let mut info_hash = Vec::new();
+    let mut saw_v2 = false;
     let mut name = String::new();
     let mut tiers = Vec::new();
     let mut web_seeds = Vec::new();
@@ -72,12 +73,10 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
     // Parse magnet parameters
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
-            // BitTorrent v2 hashes a different structure, which this client
-            // cannot fetch metadata for
+            // Ignore BitTorrent v2 hashes when a v1 `urn:btih:` is also present;
+            // only fail after the loop if the magnet is v2-only
             "xt" if value.starts_with("urn:btmh:") => {
-                return Err(anyhow!(
-                    "BitTorrent v2 magnets (urn:btmh:) are not supported"
-                ));
+                saw_v2 = true;
             }
             "xt" if value.starts_with("urn:btih:") => {
                 let hash = &value[9..]; // Skip "urn:btih:"
@@ -110,6 +109,11 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
     }
 
     if info_hash.is_empty() {
+        if saw_v2 {
+            return Err(anyhow!(
+                "BitTorrent v2 magnets (urn:btmh:) are not supported"
+            ));
+        }
         return Err(anyhow!("magnet link missing info_hash"));
     }
 
