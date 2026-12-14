@@ -34,6 +34,8 @@ use crate::magnet;
 use crate::peer::*;
 use crate::piece::*;
 use crate::tracker;
+use crate::webseed;
+use crate::webseed::{WebSeedContext, WebSeedFile};
 use crate::worker::*;
 
 use anyhow::{Result, anyhow};
@@ -45,6 +47,7 @@ use rand::distr::Alphanumeric;
 use rand::seq::SliceRandom;
 use serde::Deserialize;
 use serde_bencode::de;
+use serde_bencode::value::Value;
 use serde_bytes::ByteBuf;
 use sha1::{Digest, Sha1};
 
@@ -298,6 +301,55 @@ pub struct Torrent {
     /// BEP 27 private flag: a private torrent is never announced to the DHT or
     /// shared via PEX
     private: bool,
+    /// Web seed URLs serving the same files over HTTP (BEP 19)
+    web_seeds: Vec<String>,
+}
+
+/// Add one web seed URL to a list, dropping what is not an http(s) URL, a
+/// duplicate, or past the cap.
+///
+/// # Arguments
+///
+/// * `seeds` - Web seed URLs collected so far.
+/// * `raw` - One URL, as bencoded bytes or a magnet parameter.
+fn add_web_seed(seeds: &mut Vec<String>, raw: &[u8]) {
+    if seeds.len() >= webseed::MAX_WEBSEEDS {
+        return;
+    }
+    let Ok(url) = std::str::from_utf8(raw) else {
+        return;
+    };
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    if seeds.iter().any(|known| known == url) {
+        return;
+    }
+    seeds.push(url.to_string());
+}
+
+/// Add web seed URLs from a torrent's `url-list` (BEP 19).
+///
+/// The key holds either one URL or a list of them; anything else is ignored.
+///
+/// # Arguments
+///
+/// * `seeds` - Web seed URLs collected so far.
+/// * `value` - The decoded `url-list` value, if the torrent has one.
+fn add_web_seeds_from_url_list(seeds: &mut Vec<String>, value: Option<&Value>) {
+    match value {
+        Some(Value::Bytes(url)) => add_web_seed(seeds, url),
+        Some(Value::List(urls)) => {
+            for url in urls.iter().filter_map(|url| match url {
+                Value::Bytes(url) => Some(url.as_slice()),
+                _ => None,
+            }) {
+                add_web_seed(seeds, url);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// How a stalled download is picked up again, for its error message.
@@ -591,6 +643,9 @@ struct BencodeTorrent {
     #[serde(rename = "announce-list", default)]
     // List of tracker URLs
     announce_list: Vec<Vec<String>>,
+    // Web seed URLs (BEP 19), one URL or a list of them
+    #[serde(rename = "url-list", default)]
+    url_list: Option<Value>,
     // Informations about file
     info: BencodeInfo,
 }
@@ -859,6 +914,8 @@ impl Torrent {
         self.multi_file = bencode.info.files.is_some();
         self.files = bencode.info.file_list()?;
         self.check_paths()?;
+        // Web seeds serve the same files over HTTP when the swarm is too thin
+        add_web_seeds_from_url_list(&mut self.web_seeds, bencode.url_list.as_ref());
 
         // Peers are looked up by download, once the part file shows any are needed
         self.peer_id = peer_id;
@@ -878,11 +935,22 @@ impl Torrent {
         self.info_hash = magnet_info.info_hash;
         self.name = magnet_info.name;
         self.tiers = magnet_info.tiers;
+        // `ws=` web seeds serve the files without any peer at all
+        for seed in &magnet_info.web_seeds {
+            add_web_seed(&mut self.web_seeds, seed.as_bytes());
+        }
 
         let peer_id = Self::generate_peer_id();
 
         self.discover_peers(&peer_id)?;
         self.peer_id = peer_id.clone();
+
+        // Metadata only comes from peers, so a web seed alone cannot replace them
+        if self.peers.is_empty() {
+            return Err(anyhow!(
+                "no peers found for the magnet link; metadata can only be fetched from peers"
+            ));
+        }
 
         // Fetch metadata from peers; each retry asks the DHT for more peers and
         // dials the ones no attempt has tried yet, newly found ones first
@@ -1022,6 +1090,16 @@ impl Torrent {
         }
 
         if all_peers.is_empty() {
+            // A web seed serves the whole torrent over HTTP, so a swarm is not
+            // needed once the metadata is known
+            if !self.web_seeds.is_empty() {
+                info!(
+                    "No peers found; downloading from {} web seed(s)...",
+                    self.web_seeds.len()
+                );
+                self.dht = dht;
+                return Ok(());
+            }
             // Say why each source came up empty, not only that both did
             let trackers = tracker_error.map_or_else(|| "no peers".to_string(), |e| e.to_string());
             let dht_reason = if self.private {
@@ -1209,6 +1287,9 @@ impl Torrent {
             &result_chan,
             &state,
         );
+        // Web seeds pull their pieces from the same queue. They are not joined
+        // either: the finished flag sends them home
+        let _web_seed_workers = self.spawn_web_seeds(&work_chan, &result_chan, &state);
         // Peers carrying a worker, so a refill only starts workers for new ones
         let mut known_peers: HashSet<(Ipv4Addr, u16)> = self
             .peers
@@ -1672,6 +1753,62 @@ impl Torrent {
     fn has_worker_room(workers: &mut Vec<JoinHandle<()>>) -> bool {
         workers.retain(|handle| !handle.is_finished());
         workers.len() < MAX_WORKERS
+    }
+
+    /// Start one web seed thread per URL, up to `MAX_WEBSEEDS` at once.
+    ///
+    /// # Arguments
+    ///
+    /// * `work_chan` - Channel the web seeds take their work from.
+    /// * `result_chan` - Channel the web seeds report finished pieces on.
+    /// * `state` - Download state shared with the web seeds.
+    fn spawn_web_seeds(
+        &self,
+        work_chan: &(Sender<PieceWork>, Receiver<PieceWork>),
+        result_chan: &(Sender<PieceResult>, Receiver<PieceResult>),
+        state: &Arc<DownloadState>,
+    ) -> Vec<JoinHandle<()>> {
+        if self.web_seeds.is_empty() {
+            return Vec::new();
+        }
+
+        let files: Vec<WebSeedFile> = self
+            .files
+            .iter()
+            .map(|file| WebSeedFile {
+                path: file.path.clone(),
+                offset: file.offset,
+                length: file.length,
+            })
+            .collect();
+        let context = Arc::new(WebSeedContext {
+            name: self.name.clone(),
+            piece_length: self.piece_length,
+            total_length: self.length,
+            files,
+        });
+
+        info!(
+            "Using {} web seed(s)",
+            self.web_seeds.len().min(webseed::MAX_WEBSEEDS)
+        );
+
+        self.web_seeds
+            .iter()
+            .take(webseed::MAX_WEBSEEDS)
+            .filter_map(|seed| {
+                let base = seed.clone();
+                let context = Arc::clone(&context);
+                let work_chan = work_chan.clone();
+                let result_chan = result_chan.clone();
+                let state = Arc::clone(state);
+                thread::Builder::new()
+                    .name("web-seed".to_string())
+                    .spawn(move || webseed::run(base, context, work_chan, result_chan, state))
+                    .inspect_err(|e| warn!("Could not start a web seed: {}", e))
+                    .ok()
+            })
+            .collect()
     }
 
     /// Ask the DHT for peers on a thread of its own.

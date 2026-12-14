@@ -43,6 +43,8 @@ pub struct MagnetInfo {
     pub name: String,
     /// Tracker tiers for peer discovery
     pub tiers: Vec<Vec<String>>,
+    /// Web seed URLs from `ws=` parameters (BEP 19)
+    pub web_seeds: Vec<String>,
 }
 
 /// Parse a magnet URI.
@@ -65,6 +67,7 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
     let mut info_hash = Vec::new();
     let mut name = String::new();
     let mut tiers = Vec::new();
+    let mut web_seeds = Vec::new();
 
     // Parse magnet parameters
     for (key, value) in url.query_pairs() {
@@ -98,6 +101,10 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
             }
             "dn" => name = value.into_owned(),
             "tr" => tiers.push(vec![value.into_owned()]),
+            // Web seed (BEP 19): an HTTP server holding the same files
+            "ws" if value.starts_with("http://") || value.starts_with("https://") => {
+                web_seeds.push(value.into_owned());
+            }
             _ => {}
         }
     }
@@ -110,6 +117,7 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
         info_hash,
         name,
         tiers,
+        web_seeds,
     })
 }
 

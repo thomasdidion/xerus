@@ -40,6 +40,7 @@ mod peer;
 mod piece;
 mod torrent;
 mod tracker;
+mod webseed;
 mod worker;
 
 use std::io::{self, IsTerminal, Write};
