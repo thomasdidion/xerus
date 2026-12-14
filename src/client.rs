@@ -161,27 +161,15 @@ impl Client {
     pub fn new(peer: Peer, peer_id: Vec<u8>, info_hash: Vec<u8>) -> Result<Client> {
         // Open connection with remote peer
         let peer_socket = SocketAddr::new(IpAddr::V4(peer.ip), peer.port);
-        let conn = match TcpStream::connect_timeout(
-            &peer_socket,
-            Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        ) {
-            Ok(conn) => conn,
-            Err(_) => return Err(anyhow!("could not connect to peer")),
-        };
+        let conn =
+            TcpStream::connect_timeout(&peer_socket, Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .map_err(|e| anyhow!("could not connect to {}:{}: {}", peer.ip, peer.port, e))?;
 
         // Set timeouts immediately after connection
-        if conn
-            .set_read_timeout(Some(Duration::from_secs(IO_TIMEOUT_SECS)))
-            .is_err()
-        {
-            return Err(anyhow!("could not set read timeout"));
-        }
-        if conn
-            .set_write_timeout(Some(Duration::from_secs(IO_TIMEOUT_SECS)))
-            .is_err()
-        {
-            return Err(anyhow!("could not set write timeout"));
-        }
+        conn.set_read_timeout(Some(Duration::from_secs(IO_TIMEOUT_SECS)))
+            .map_err(|e| anyhow!("could not set read timeout: {}", e))?;
+        conn.set_write_timeout(Some(Duration::from_secs(IO_TIMEOUT_SECS)))
+            .map_err(|e| anyhow!("could not set write timeout: {}", e))?;
 
         info!("Connected to peer {:?}", peer.id);
 
@@ -300,22 +288,14 @@ impl Client {
     /// Returns an error if the underlying TCP stream doesn't support timeout configuration.
     pub fn set_connection_timeout(&self, secs: u64) -> Result<()> {
         // Set write timeout
-        if self
-            .conn
+        self.conn
             .set_write_timeout(Some(Duration::from_secs(secs)))
-            .is_err()
-        {
-            return Err(anyhow!("could not set write timeout"));
-        }
+            .map_err(|e| anyhow!("could not set write timeout: {}", e))?;
 
         // Set read timeout
-        if self
-            .conn
+        self.conn
             .set_read_timeout(Some(Duration::from_secs(secs)))
-            .is_err()
-        {
-            return Err(anyhow!("could not set read timeout"));
-        }
+            .map_err(|e| anyhow!("could not set read timeout: {}", e))?;
 
         Ok(())
     }
@@ -367,9 +347,9 @@ impl Client {
         // Read handshake received from remote peer
         let handshake_len: usize = self.read_handshake_len()?;
         let mut handshake_buf: Vec<u8> = vec![0; 48 + handshake_len];
-        if self.conn.read_exact(&mut handshake_buf).is_err() {
-            return Err(anyhow!("could not read handshake received from peer"));
-        }
+        self.conn
+            .read_exact(&mut handshake_buf)
+            .map_err(|e| anyhow!("could not read handshake from peer: {}", e))?;
 
         // Check info hash received from remote peer
         let handshake_decoded: Handshake = deserialize_handshake(&handshake_buf, handshake_len)?;
@@ -732,11 +712,9 @@ impl Client {
     fn read_handshake_len(&mut self) -> Result<usize> {
         // Read 1 byte into buffer
         let mut buf = [0; 1];
-        if self.conn.read_exact(&mut buf).is_err() {
-            return Err(anyhow!(
-                "could not read handshake length received from peer"
-            ));
-        }
+        self.conn
+            .read_exact(&mut buf)
+            .map_err(|e| anyhow!("could not read handshake length from peer: {}", e))?;
 
         // Get handshake length
         let handshake_len = buf[0] as usize;
@@ -787,9 +765,9 @@ impl Client {
 
         // Read message
         let mut message_buf: Vec<u8> = vec![0; message_len];
-        if self.conn.read_exact(&mut message_buf).is_err() {
-            return Err(anyhow!("could not read message received from peer"));
-        }
+        self.conn
+            .read_exact(&mut message_buf)
+            .map_err(|e| anyhow!("could not read message from peer: {}", e))?;
 
         // Deserialize message
         let message: Message = deserialize_message(&message_buf, message_len)?;
@@ -811,14 +789,13 @@ impl Client {
     /// Returns an error if network read fails or data cannot be parsed as u32.
     fn read_message_len(&mut self) -> Result<usize> {
         // Read bytes into buffer
-        let mut buf = vec![0; 4];
-        if self.conn.read_exact(&mut buf).is_err() {
-            return Err(anyhow!("could not read message length received from peer"));
-        }
+        let mut buf = [0u8; 4];
+        self.conn
+            .read_exact(&mut buf)
+            .map_err(|e| anyhow!("could not read message length from peer: {}", e))?;
 
         // Get message length
-        let mut cursor = Cursor::new(buf);
-        let message_len = cursor.read_u32::<BigEndian>()? as usize;
+        let message_len = u32::from_be_bytes(buf) as usize;
 
         Ok(message_len)
     }
@@ -876,9 +853,9 @@ impl Client {
 
         info!("Send MESSAGE_INTERESTED to peer {:?}", self.peer.id);
 
-        if self.conn.write(&message_encoded).is_err() {
-            return Err(anyhow!("could not send MESSAGE_INTERESTED to peer"));
-        }
+        self.conn
+            .write_all(&message_encoded)
+            .map_err(|e| anyhow!("could not send MESSAGE_INTERESTED to peer: {}", e))?;
 
         Ok(())
     }
@@ -895,9 +872,9 @@ impl Client {
 
         info!("Send MESSAGE_NOT_INTERESTED to peer {:?}", self.peer.id);
 
-        if self.conn.write(&message_encoded).is_err() {
-            return Err(anyhow!("could not send MESSAGE_NOT_INTERESTED to peer"));
-        }
+        self.conn
+            .write_all(&message_encoded)
+            .map_err(|e| anyhow!("could not send MESSAGE_NOT_INTERESTED to peer: {}", e))?;
 
         Ok(())
     }
@@ -929,9 +906,9 @@ impl Client {
 
         info!("Send MESSAGE_HAVE to peer {:?}", self.peer.id);
 
-        if self.conn.write(&message_encoded).is_err() {
-            return Err(anyhow!("could not send MESSAGE_HAVE to peer"));
-        }
+        self.conn
+            .write_all(&message_encoded)
+            .map_err(|e| anyhow!("could not send MESSAGE_HAVE to peer: {}", e))?;
 
         Ok(())
     }
@@ -962,12 +939,12 @@ impl Client {
         info!("Receive MESSAGE_HAVE from peer {:?}", self.peer.id);
 
         // Check if message id and payload are valid
-        if message.id != MESSAGE_HAVE || message.payload.to_vec().len() != 4 {
+        if message.id != MESSAGE_HAVE || message.payload.len() != 4 {
             return Err(anyhow!("received invalid MESSAGE_HAVE from peer"));
         }
 
         // Get piece index
-        let mut payload_cursor = Cursor::new(message.payload.to_vec());
+        let mut payload_cursor = Cursor::new(&message.payload);
         let index = payload_cursor.read_u32::<BigEndian>()?;
 
         // Update bitfield
@@ -1094,9 +1071,9 @@ impl Client {
             self.peer.id
         );
 
-        if self.conn.write(&message_encoded).is_err() {
-            return Err(anyhow!("could not send MESSAGE_REQUEST to peer"));
-        }
+        self.conn
+            .write_all(&message_encoded)
+            .map_err(|e| anyhow!("could not send MESSAGE_REQUEST to peer: {}", e))?;
 
         Ok(())
     }
@@ -1138,9 +1115,9 @@ impl Client {
             self.peer.id
         );
 
-        if self.conn.write(&message_encoded).is_err() {
-            return Err(anyhow!("could not send MESSAGE_CANCEL to peer"));
-        }
+        self.conn
+            .write_all(&message_encoded)
+            .map_err(|e| anyhow!("could not send MESSAGE_CANCEL to peer: {}", e))?;
 
         Ok(())
     }
@@ -1185,12 +1162,10 @@ impl Client {
         info!("Receive MESSAGE_PIECE from peer {:?}", self.peer.id);
 
         // Check if message id and payload are valid
-        if message.id != MESSAGE_PIECE || message.payload.to_vec().len() < 8 {
+        let payload = &message.payload;
+        if message.id != MESSAGE_PIECE || payload.len() < 8 {
             return Err(anyhow!("received invalid MESSAGE_PIECE from peer"));
         }
-
-        // Get message payload
-        let payload: Vec<u8> = message.payload.to_vec();
 
         // Get piece index
         let mut payload_cursor = Cursor::new(&payload[0..4]);
