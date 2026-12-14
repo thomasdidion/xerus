@@ -464,31 +464,53 @@ fn fully_covered(slots: &[FileSlot], segments: &[Segment], start: u64, end: u64)
     cursor == end
 }
 
-/// Read a piece out of the files holding it, laid out as the piece is.
+/// Read a piece into `buffer` out of the files holding it, reusing cached
+/// read-only handles per slot.
 fn read_piece(
     slots: &[FileSlot],
+    handles: &mut [Option<(File, u64)>],
     segments: &[Segment],
     start: u64,
-    length: u64,
-) -> Option<Vec<u8>> {
-    let mut buffer = vec![0u8; usize::try_from(length).ok()?];
+    buffer: &mut [u8],
+) -> bool {
     for segment in segments {
         let slot = &slots[segment.slot];
-        let path = if slot.finalized {
-            &slot.final_path
-        } else {
-            &slot.part_path
-        };
-        let mut file = File::open(path).ok()?;
-        if file.metadata().ok()?.len() < segment.local + segment.length {
-            return None;
+        let handle = &mut handles[segment.slot];
+        if handle.is_none() {
+            let path = if slot.finalized {
+                &slot.final_path
+            } else {
+                &slot.part_path
+            };
+            let Ok(file) = File::open(path) else {
+                return false;
+            };
+            let Ok(meta) = file.metadata() else {
+                return false;
+            };
+            *handle = Some((file, meta.len()));
         }
-        file.seek(SeekFrom::Start(segment.local)).ok()?;
-        let begin = usize::try_from(slot.offset + segment.local - start).ok()?;
-        let end = begin + usize::try_from(segment.length).ok()?;
-        file.read_exact(&mut buffer[begin..end]).ok()?;
+        let Some((file, file_len)) = handle.as_mut() else {
+            return false;
+        };
+        if *file_len < segment.local + segment.length {
+            return false;
+        }
+        if file.seek(SeekFrom::Start(segment.local)).is_err() {
+            return false;
+        }
+        let Ok(begin) = usize::try_from(slot.offset + segment.local - start) else {
+            return false;
+        };
+        let Ok(seg_len) = usize::try_from(segment.length) else {
+            return false;
+        };
+        let end = begin + seg_len;
+        if end > buffer.len() || file.read_exact(&mut buffer[begin..end]).is_err() {
+            return false;
+        }
     }
-    Some(buffer)
+    true
 }
 
 /// Write a verified piece into its selected `.part` files and rename any file
@@ -1074,19 +1096,6 @@ impl Torrent {
             return Ok(());
         }
 
-        // Say how much of the torrent this run fetches: a selection downloads a
-        // subset of the pieces
-        if wanted_count == self.pieces_hashes.len() {
-            println!("Downloading {:?} ({} pieces)", self.name, wanted_count);
-        } else {
-            println!(
-                "Downloading {:?} ({} of {} pieces)",
-                self.name,
-                wanted_count,
-                self.pieces_hashes.len()
-            );
-        }
-
         let resumed = self.verify_existing_slots(&mut slots, &wanted, &state)?;
         if resumed > 0 {
             info!("Resuming download: {} pieces already verified", resumed);
@@ -1131,6 +1140,19 @@ impl Torrent {
         // Everything selected is already verified and published on disk
         if resumed == wanted_count {
             return Ok(());
+        }
+
+        // Say how much of the torrent this run fetches: a selection downloads a
+        // subset of the pieces
+        if wanted_count == self.pieces_hashes.len() {
+            println!("Downloading {:?} ({} pieces)", self.name, wanted_count);
+        } else {
+            println!(
+                "Downloading {:?} ({} of {} pieces)",
+                self.name,
+                wanted_count,
+                self.pieces_hashes.len()
+            );
         }
 
         // Pre-create and size each sparse `.part` file without holding all file
@@ -1401,41 +1423,75 @@ impl Torrent {
             slot.finalized = std::fs::metadata(&slot.final_path)
                 .is_ok_and(|meta| meta.is_file() && meta.len() == slot.length);
         }
+        let mut on_disk: Vec<bool> = slots
+            .iter()
+            .map(|slot| slot.finalized || slot.part_path.exists())
+            .collect();
 
         // Resume from what is on disk: re-hash every wanted piece held there.
         // A finished file of the right length is hashed too, so a stale or
         // corrupt one is written again instead of being kept
         let mut corrupt: Vec<usize> = Vec::new();
-        for (index, flag) in wanted.iter().enumerate() {
-            if !*flag {
-                continue;
-            }
-            let piece = index as u32;
-            let start = self.get_piece_offset(piece);
-            let end = start + u64::from(self.get_piece_length(piece)?);
-            let segments = piece_segments(slots, start, end);
-            // A piece reaching into an unselected file cannot be checked from
-            // what is on disk: it is fetched again
-            if !fully_covered(slots, &segments, start, end) {
-                continue;
-            }
-            // If an overlapping neighbour has no .part yet, the piece is simply
-            // missing — do not blame an already-finalized neighbour for it
-            let Some(buffer) = read_piece(slots, &segments, start, end - start) else {
-                continue;
-            };
-            if Sha1::digest(&buffer).as_slice() == self.pieces_hashes[index].as_slice() {
-                state.mark_completed(piece);
-                continue;
-            }
-            // Only blame finalized files when every segment came from one; an
-            // unfinished .part neighbour with holes simply hasn't fetched this
-            // straddling piece yet
-            if segments.iter().all(|segment| slots[segment.slot].finalized) {
-                for segment in &segments {
-                    if slots[segment.slot].finalized {
-                        slots[segment.slot].finalized = false;
-                        corrupt.push(segment.slot);
+        if on_disk.iter().any(|&present| present) {
+            let mut read_handles: Vec<Option<(File, u64)>> =
+                (0..slots.len()).map(|_| None).collect();
+            let mut buffer = vec![0u8; self.piece_length as usize];
+            let mut next_close = 0usize;
+
+            for (index, flag) in wanted.iter().enumerate() {
+                if !*flag {
+                    continue;
+                }
+                let piece = index as u32;
+                let piece_len = self.get_piece_length(piece)? as usize;
+                let start = self.get_piece_offset(piece);
+                let end = start + piece_len as u64;
+
+                // Release handles for slots this scan has moved past
+                while next_close < slots.len()
+                    && slots[next_close].offset + slots[next_close].length <= start
+                {
+                    read_handles[next_close] = None;
+                    next_close += 1;
+                }
+
+                let segments = piece_segments(slots, start, end);
+                // A piece reaching into an unselected file cannot be checked from
+                // what is on disk: it is fetched again
+                if !fully_covered(slots, &segments, start, end) {
+                    continue;
+                }
+                // If an overlapping neighbour has no file on disk yet, the piece
+                // is simply missing — do not blame an already-finalized neighbour
+                if segments.iter().any(|segment| !on_disk[segment.slot]) {
+                    continue;
+                }
+                if !read_piece(
+                    slots,
+                    &mut read_handles,
+                    &segments,
+                    start,
+                    &mut buffer[..piece_len],
+                ) {
+                    continue;
+                }
+                if Sha1::digest(&buffer[..piece_len]).as_slice()
+                    == self.pieces_hashes[index].as_slice()
+                {
+                    state.mark_completed(piece);
+                    continue;
+                }
+                // Only blame finalized files when every segment came from one; an
+                // unfinished .part neighbour with holes simply hasn't fetched this
+                // straddling piece yet
+                if segments.iter().all(|segment| slots[segment.slot].finalized) {
+                    for segment in &segments {
+                        if slots[segment.slot].finalized {
+                            slots[segment.slot].finalized = false;
+                            read_handles[segment.slot] = None;
+                            on_disk[segment.slot] = slots[segment.slot].part_path.exists();
+                            corrupt.push(segment.slot);
+                        }
                     }
                 }
             }
