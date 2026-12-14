@@ -42,7 +42,7 @@
 //! - Peer IDs should be randomly generated to avoid tracking
 //! - Handshake validation prevents protocol confusion attacks
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 const PROTOCOL_ID: &str = "BitTorrent protocol";
 
@@ -173,26 +173,30 @@ impl Handshake {
 ///
 /// # Validation
 ///
-/// This function does not validate the protocol string or reserved bytes -
-/// that should be done by the caller after deserialization.
+/// Validates that the buffer holds all fixed fields and that the protocol
+/// string matches `"BitTorrent protocol"`.
 pub fn deserialize_handshake(buf: &[u8], pstrlen: usize) -> Result<Handshake> {
-    // Get pstr
-    let pstr = buf[0..pstrlen].to_vec();
-    // Get reserved
-    let reserved = buf[pstrlen..(pstrlen + 8)].to_vec();
-    // Get info hash
-    let info_hash = buf[(pstrlen + 8)..(pstrlen + 8 + 20)].to_vec();
-    // Get peer id
-    let peer_id = buf[(pstrlen + 8 + 20)..].to_vec();
+    let end = pstrlen
+        .checked_add(48)
+        .ok_or_else(|| anyhow!("invalid handshake length"))?;
+    let buf = buf
+        .get(..end)
+        .ok_or_else(|| anyhow!("truncated handshake received from peer"))?;
 
-    // Build handshake
-    let handshake = Handshake {
+    let pstr = &buf[0..pstrlen];
+    if pstr != PROTOCOL_ID.as_bytes() {
+        return Err(anyhow!("unexpected protocol string in handshake"));
+    }
+
+    let reserved = buf[pstrlen..(pstrlen + 8)].to_vec();
+    let info_hash = buf[(pstrlen + 8)..(pstrlen + 8 + 20)].to_vec();
+    let peer_id = buf[(pstrlen + 8 + 20)..end].to_vec();
+
+    Ok(Handshake {
         pstrlen,
-        pstr,
+        pstr: pstr.to_vec(),
         reserved,
         info_hash,
         peer_id,
-    };
-
-    Ok(handshake)
+    })
 }

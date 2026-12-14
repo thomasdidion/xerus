@@ -1521,7 +1521,7 @@ impl Dht {
 
 impl Drop for Dht {
     fn drop(&mut self) {
-        let _ = self.tx.send(Cmd::Shutdown);
+        let _ = self.tx.try_send(Cmd::Shutdown);
     }
 }
 

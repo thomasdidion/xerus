@@ -35,7 +35,7 @@
 //! A keep-alive message has length 0 and no ID or payload. It's sent periodically
 //! to prevent connection timeouts.
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use byteorder::{BigEndian, WriteBytesExt};
 
 type MessageId = u8;
@@ -118,12 +118,14 @@ impl Message {
 /// * `message_len` - The message length.
 ///
 pub fn deserialize_message(message_buf: &[u8], message_len: usize) -> Result<Message> {
-    // Get message id
-    let id: MessageId = message_buf[0];
-    // Get message payload
-    let payload: MessagePayload = message_buf[1..message_len].to_vec();
-    // Build message
-    let message: Message = Message::new_with_payload(id, payload);
+    if message_len == 0 {
+        return Err(anyhow!("cannot deserialize empty message"));
+    }
+    let slice = message_buf
+        .get(..message_len)
+        .ok_or_else(|| anyhow!("truncated message buffer"))?;
+    let id: MessageId = slice[0];
+    let payload: MessagePayload = slice[1..].to_vec();
 
-    Ok(message)
+    Ok(Message::new_with_payload(id, payload))
 }

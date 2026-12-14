@@ -254,11 +254,12 @@ fn query_udp_tracker(
     }
     let connection_id = reader.read_u64::<BigEndian>()?;
 
-    // Send announce request
+    // Send announce request with a fresh transaction ID (BEP 15)
+    let announce_tx_id = rand::random::<u32>();
     let mut ann_req = Vec::new();
     ann_req.write_u64::<BigEndian>(connection_id)?;
     ann_req.write_u32::<BigEndian>(1)?; // action (announce)
-    ann_req.write_u32::<BigEndian>(transaction_id)?;
+    ann_req.write_u32::<BigEndian>(announce_tx_id)?;
     ann_req.extend_from_slice(info_hash);
     ann_req.extend_from_slice(peer_id);
     ann_req.write_u64::<BigEndian>(0)?;
@@ -303,7 +304,10 @@ fn query_udp_tracker(
         return Err(anyhow!("UDP tracker announce failed: action {}", action));
     }
 
-    let _transaction_id = reader.read_u32::<BigEndian>()?;
+    let resp_transaction_id = reader.read_u32::<BigEndian>()?;
+    if resp_transaction_id != announce_tx_id {
+        return Err(anyhow!("UDP tracker announce transaction ID mismatch"));
+    }
     let _interval = reader.read_u32::<BigEndian>()?;
     let _leechers = reader.read_u32::<BigEndian>()?;
     let _seeders = reader.read_u32::<BigEndian>()?;
