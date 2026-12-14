@@ -80,6 +80,12 @@ const PEER_REFILL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const SHA1_HASH_SIZE: usize = 20;
 // Largest piece length accepted; real torrents stay at or below 16 MiB
 const MAX_PIECE_LENGTH: u32 = 16 * 1024 * 1024;
+// Largest .torrent file accepted before decoding bencode
+const MAX_TORRENT_SIZE: u64 = 16 * 1024 * 1024;
+// Maximum number of pieces accepted in a torrent
+const MAX_PIECES: usize = 1_048_576;
+// Maximum number of files accepted in a multi-file torrent
+const MAX_FILES: usize = 100_000;
 // Worker threads running at once, one per peer: refills stop here
 const MAX_WORKERS: usize = 200;
 
@@ -250,10 +256,31 @@ impl BencodeInfo {
         }
     }
 
+    /// Reject a multi-file torrent whose file count exceeds `MAX_FILES`.
+    fn check_file_count(&self) -> Result<()> {
+        let file_count = self.files.as_ref().map_or(0, Vec::len);
+        if file_count > MAX_FILES {
+            return Err(anyhow!(
+                "torrent has too many files: {} (max {})",
+                file_count,
+                MAX_FILES
+            ));
+        }
+        Ok(())
+    }
+
     /// Split bencoded pieces into vectors of SHA-1 hashes.
     fn split_pieces_hashes(&self) -> Result<Vec<Vec<u8>>> {
         if !self.pieces.len().is_multiple_of(SHA1_HASH_SIZE) {
             return Err(anyhow!("torrent is invalid"));
+        }
+        let count = self.pieces.len() / SHA1_HASH_SIZE;
+        if count > MAX_PIECES {
+            return Err(anyhow!(
+                "torrent has too many pieces: {} (max {})",
+                count,
+                MAX_PIECES
+            ));
         }
 
         Ok(self
@@ -332,13 +359,21 @@ impl Torrent {
     ///
     pub fn open_torrent(&mut self, filepath: PathBuf) -> Result<()> {
         // Open torrent
-        let mut file = File::open(&filepath)
+        let file = File::open(&filepath)
             .map_err(|e| anyhow!("could not open torrent '{}': {}", filepath.display(), e))?;
 
-        // Read torrent content in a buffer
-        let mut buf = vec![];
-        file.read_to_end(&mut buf)
+        // Read at most one byte past the cap so an oversized file is rejected
+        // before decoding bencode
+        let mut buf = Vec::new();
+        file.take(MAX_TORRENT_SIZE + 1)
+            .read_to_end(&mut buf)
             .map_err(|e| anyhow!("could not read torrent '{}': {}", filepath.display(), e))?;
+        if buf.len() as u64 > MAX_TORRENT_SIZE {
+            return Err(anyhow!(
+                "torrent file exceeds maximum size of {} bytes",
+                MAX_TORRENT_SIZE
+            ));
+        }
         // Deserialize bencoded data from torrent
         let bencode = de::from_bytes::<BencodeTorrent>(&buf)
             .map_err(|e| anyhow!("could not decode torrent: {}", e))?;
@@ -365,6 +400,7 @@ impl Torrent {
         // Without trackers the download falls back to the DHT, unless the
         // torrent is private (BEP 27)
         self.private = bencode.info.private.is_some_and(|value| value != 0);
+        bencode.info.check_file_count()?;
         self.pieces_hashes = bencode.info.split_pieces_hashes()?;
         self.piece_length = bencode.info.piece_length;
         self.length = bencode.info.total_length()?;
@@ -445,6 +481,7 @@ impl Torrent {
 
         // Populate torrent fields
         self.private = info.private.is_some_and(|value| value != 0);
+        info.check_file_count()?;
         self.pieces_hashes = info.split_pieces_hashes()?;
         self.piece_length = info.piece_length;
         self.length = info.total_length()?;

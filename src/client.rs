@@ -78,6 +78,8 @@ const METADATA_PIECE_SIZE: u32 = 16384;
 const MAX_METADATA_SIZE: u32 = 16 * 1024 * 1024;
 // Maximum message size to accept from peers (256 KiB)
 const MAX_MESSAGE_SIZE: usize = 256 * 1024;
+// Maximum bitfield size grown from HAVE messages (128 KiB = 1,048,576 pieces)
+const MAX_BITFIELD_BYTES: usize = 1_048_576 / 8;
 
 // BEP 9 metadata message types
 const METADATA_MSG_REQUEST: u8 = 0;
@@ -254,21 +256,16 @@ impl Client {
     /// The bitfield grows dynamically: if piece index 100 is set but bitfield only
     /// has space for 64 pieces (8 bytes), it will be extended to accommodate.
     pub fn set_piece(&mut self, index: u32) {
-        let byte_index = index / 8;
+        let byte_index = (index / 8) as usize;
+        if byte_index >= MAX_BITFIELD_BYTES {
+            return;
+        }
         let offset = index % 8;
 
-        // Create a new bitfield
-        let mut bitfield: Vec<u8> = self.bitfield.to_vec();
-
-        // Resize bitfield if needed to accommodate the piece index
-        if byte_index >= bitfield.len() as u32 {
-            let additional_bytes = (byte_index as usize) - bitfield.len() + 1;
-            bitfield.extend(vec![0; additional_bytes]);
+        if byte_index >= self.bitfield.len() {
+            self.bitfield.resize(byte_index + 1, 0);
         }
-
-        // Set piece index into bitfield
-        bitfield[byte_index as usize] |= (1 << (7 - offset)) as u8;
-        self.bitfield = bitfield;
+        self.bitfield[byte_index] |= 1u8 << (7 - offset);
     }
 
     /// Sets read and write timeouts on the TCP connection.
