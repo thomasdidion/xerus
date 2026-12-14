@@ -185,6 +185,15 @@ impl Worker {
             return false;
         }
 
+        // BEP 6 requires declaring initial availability immediately after the
+        // handshake when both peers support the fast extension
+        if client.supports_fast() {
+            if let Err(e) = client.send_have_none() {
+                debug!("Sending HAVE_NONE failed with peer {:?}: {}", pid, e);
+                return false;
+            }
+        }
+
         if let Err(e) = client.read_bitfield() {
             debug!("Reading bitfield failed from peer {:?}: {}", pid, e);
             return false;
@@ -382,8 +391,8 @@ impl Worker {
                 );
                 return Err(anyhow!("no piece data received from peer"));
             }
-            // If client is unchoked by peer
-            if !client.is_choked() {
+            // Request blocks when unchoked, or when this piece is allowed-fast (BEP 6)
+            if !client.is_choked() || client.is_allowed_fast(piece_work.index) {
                 while piece_work.requests < NB_REQUESTS_MAX {
                     let Some((begin, block_size)) = piece_work.next_request() else {
                         break;
@@ -401,7 +410,9 @@ impl Worker {
             match message.id {
                 MESSAGE_CHOKE => {
                     client.read_choke();
-                    piece_work.release_requests();
+                    if !client.supports_fast() {
+                        piece_work.release_requests();
+                    }
                     warn!("Peer choked us, waiting for unchoke...");
                 }
                 MESSAGE_UNCHOKE => {
@@ -409,6 +420,29 @@ impl Worker {
                     info!("Peer unchoked us, resuming downloads");
                 }
                 MESSAGE_HAVE => client.read_have(message)?,
+                MESSAGE_HAVE_ALL if client.supports_fast() => {
+                    client.read_have_all(&message)?;
+                }
+                MESSAGE_HAVE_NONE if client.supports_fast() => {
+                    client.read_have_none(&message)?;
+                    return Err(anyhow!("peer has no pieces"));
+                }
+                MESSAGE_ALLOWED_FAST if client.supports_fast() => {
+                    client.read_allowed_fast(&message)?;
+                }
+                MESSAGE_SUGGEST_PIECE if client.supports_fast() => {
+                    client.read_suggest_piece(&message)?;
+                }
+                MESSAGE_REJECT_REQUEST if client.supports_fast() => {
+                    let (index, _begin, _length) = Client::parse_block_request(&message)?;
+                    if index == piece_work.index && piece_work.requests > 0 {
+                        return Err(anyhow!("peer rejected block request for piece {}", index));
+                    }
+                }
+                MESSAGE_REQUEST if client.supports_fast() => {
+                    let (index, begin, length) = Client::parse_block_request(&message)?;
+                    client.send_reject_request(index, begin, length)?;
+                }
                 MESSAGE_PIECE => {
                     let received = client.read_piece(message, piece_work)?;
                     // Duplicates and leftovers say nothing about this attempt

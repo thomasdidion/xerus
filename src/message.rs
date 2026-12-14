@@ -28,6 +28,11 @@
 //! | 6 | REQUEST | Request a block (payload: index, begin, length) |
 //! | 7 | PIECE | Block data (payload: index, begin, data) |
 //! | 8 | CANCEL | Cancel a request (payload: index, begin, length) |
+//! | 13 | SUGGEST PIECE | Advisory piece to download (BEP 6; payload: piece index) |
+//! | 14 | HAVE ALL | Peer has all pieces (BEP 6; no payload) |
+//! | 15 | HAVE NONE | Peer has no pieces (BEP 6; no payload) |
+//! | 16 | REJECT REQUEST | Request rejected (BEP 6; payload: index, begin, length) |
+//! | 17 | ALLOWED FAST | Piece allowed while choked (BEP 6; payload: piece index) |
 //! | 20 | EXTENDED | Extension protocol message (BEP 10) |
 //!
 //! ## Keep-Alive Messages
@@ -52,6 +57,11 @@ pub const MESSAGE_REQUEST: MessageId = 6;
 pub const MESSAGE_PIECE: MessageId = 7;
 #[allow(dead_code)]
 pub const MESSAGE_CANCEL: MessageId = 8;
+pub const MESSAGE_SUGGEST_PIECE: MessageId = 13;
+pub const MESSAGE_HAVE_ALL: MessageId = 14;
+pub const MESSAGE_HAVE_NONE: MessageId = 15;
+pub const MESSAGE_REJECT_REQUEST: MessageId = 16;
+pub const MESSAGE_ALLOWED_FAST: MessageId = 17;
 pub const MESSAGE_EXTENDED: MessageId = 20; // Extension protocol (BEP 10)
 pub const MESSAGE_KEEPALIVE: MessageId = 255; // Special value for keep-alive (length 0)
 

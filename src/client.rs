@@ -59,10 +59,10 @@ use crate::piece::*;
 
 use anyhow::{Result, anyhow};
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use log::info;
+use log::{debug, info};
 use serde::{Deserialize, Serialize};
 use serde_bencode::{de, ser};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -85,6 +85,8 @@ const MAX_BITFIELD_BYTES: usize = 1_048_576 / 8;
 const METADATA_MSG_REQUEST: u8 = 0;
 const METADATA_MSG_DATA: u8 = 1;
 const METADATA_MSG_REJECT: u8 = 2;
+// Cap on allowed-fast pieces stored per peer (BEP 6)
+const MAX_ALLOWED_FAST: usize = 64;
 
 /// Extension handshake message structure (BEP 10).
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -132,6 +134,12 @@ pub struct Client {
     choked: bool,
     /// Whether the peer supports extension protocol (BEP 10)
     supports_extensions: bool,
+    /// Whether the peer supports the fast extension (BEP 6)
+    supports_fast: bool,
+    /// Whether the peer advertised having all pieces via HAVE_ALL (BEP 6)
+    has_all: bool,
+    /// Pieces the peer permits us to request even while choked (BEP 6)
+    allowed_fast: HashSet<u32>,
     /// Peer's ut_metadata extension ID (0 if not supported)
     peer_ut_metadata_id: u8,
     /// Size of torrent metadata in bytes (from peer's extension handshake)
@@ -185,6 +193,9 @@ impl Client {
             bitfield: vec![],
             choked: true,
             supports_extensions: false,
+            supports_fast: false,
+            has_all: false,
+            allowed_fast: HashSet::new(),
             peer_ut_metadata_id: 0,
             peer_metadata_size: 0,
         };
@@ -195,6 +206,16 @@ impl Client {
     /// Returns whether the peer supports extension protocol (BEP 10).
     pub fn supports_extensions(&self) -> bool {
         self.supports_extensions
+    }
+
+    /// Returns whether the peer supports the fast extension (BEP 6).
+    pub fn supports_fast(&self) -> bool {
+        self.supports_fast
+    }
+
+    /// Returns whether the peer allows requesting this piece while choked (BEP 6).
+    pub fn is_allowed_fast(&self, index: u32) -> bool {
+        self.allowed_fast.contains(&index)
     }
 
     /// Returns true if peer supports ut_metadata extension (BEP 9).
@@ -231,6 +252,9 @@ impl Client {
     /// ...
     /// ```
     pub fn has_piece(&self, index: u32) -> bool {
+        if self.has_all {
+            return true;
+        }
         let byte_index = index / 8;
         let offset = index % 8;
 
@@ -355,8 +379,9 @@ impl Client {
             return Err(anyhow!("invalid handshake received from peer"));
         }
 
-        // Check if peer supports extension protocol (BEP 10)
+        // Check peer's negotiated protocol extensions (BEP 10, BEP 6)
         self.supports_extensions = handshake_decoded.supports_extensions();
+        self.supports_fast = handshake_decoded.supports_fast();
 
         Ok(())
     }
@@ -411,7 +436,24 @@ impl Client {
 
             match message.id {
                 MESSAGE_BITFIELD => {
+                    self.has_all = false;
                     self.bitfield = message.payload.to_vec();
+                    continue;
+                }
+                MESSAGE_HAVE_ALL if self.supports_fast => {
+                    let _ = self.read_have_all(&message);
+                    continue;
+                }
+                MESSAGE_HAVE_NONE if self.supports_fast => {
+                    let _ = self.read_have_none(&message);
+                    continue;
+                }
+                MESSAGE_ALLOWED_FAST if self.supports_fast => {
+                    let _ = self.read_allowed_fast(&message);
+                    continue;
+                }
+                MESSAGE_SUGGEST_PIECE if self.supports_fast => {
+                    let _ = self.read_suggest_piece(&message);
                     continue;
                 }
                 MESSAGE_HAVE => {
@@ -882,6 +924,109 @@ impl Client {
         Ok(())
     }
 
+    /// Processes a HAVE_ALL message from the peer (BEP 6).
+    pub fn read_have_all(&mut self, message: &Message) -> Result<()> {
+        if message.id != MESSAGE_HAVE_ALL || !message.payload.is_empty() {
+            return Err(anyhow!("received invalid MESSAGE_HAVE_ALL from peer"));
+        }
+        info!("Receive MESSAGE_HAVE_ALL from peer {:?}", self.peer.id);
+        self.has_all = true;
+        Ok(())
+    }
+
+    /// Processes a HAVE_NONE message from the peer (BEP 6).
+    pub fn read_have_none(&mut self, message: &Message) -> Result<()> {
+        if message.id != MESSAGE_HAVE_NONE || !message.payload.is_empty() {
+            return Err(anyhow!("received invalid MESSAGE_HAVE_NONE from peer"));
+        }
+        info!("Receive MESSAGE_HAVE_NONE from peer {:?}", self.peer.id);
+        self.has_all = false;
+        self.bitfield.clear();
+        Ok(())
+    }
+
+    /// Processes an ALLOWED_FAST message from the peer (BEP 6).
+    pub fn read_allowed_fast(&mut self, message: &Message) -> Result<()> {
+        if message.id != MESSAGE_ALLOWED_FAST || message.payload.len() != 4 {
+            return Err(anyhow!("received invalid MESSAGE_ALLOWED_FAST from peer"));
+        }
+        let index = Cursor::new(&message.payload).read_u32::<BigEndian>()?;
+        if self.allowed_fast.len() < MAX_ALLOWED_FAST {
+            self.allowed_fast.insert(index);
+        }
+        debug!(
+            "Receive MESSAGE_ALLOWED_FAST for piece {} from peer {:?}",
+            index, self.peer.id
+        );
+        Ok(())
+    }
+
+    /// Processes a SUGGEST_PIECE message from the peer (BEP 6).
+    pub fn read_suggest_piece(&self, message: &Message) -> Result<()> {
+        if message.id != MESSAGE_SUGGEST_PIECE || message.payload.len() != 4 {
+            return Err(anyhow!("received invalid MESSAGE_SUGGEST_PIECE from peer"));
+        }
+        let index = Cursor::new(&message.payload).read_u32::<BigEndian>()?;
+        debug!(
+            "Receive MESSAGE_SUGGEST_PIECE for piece {} from peer {:?}",
+            index, self.peer.id
+        );
+        Ok(())
+    }
+
+    /// Sends a HAVE_NONE message to declare zero available pieces right after
+    /// the handshake (BEP 6).
+    pub fn send_have_none(&mut self) -> Result<()> {
+        let encoded = Message::new(MESSAGE_HAVE_NONE).serialize()?;
+        self.conn
+            .write_all(&encoded)
+            .map_err(|e| anyhow!("could not send MESSAGE_HAVE_NONE to peer: {}", e))?;
+        self.conn
+            .flush()
+            .map_err(|e| anyhow!("could not flush MESSAGE_HAVE_NONE to peer: {}", e))?;
+        debug!("Send MESSAGE_HAVE_NONE to peer {:?}", self.peer.id);
+        Ok(())
+    }
+
+    /// Parses a 12-byte `(index, begin, length)` block descriptor from REQUEST or REJECT_REQUEST.
+    pub fn parse_block_request(message: &Message) -> Result<(u32, u32, u32)> {
+        if message.payload.len() != 12 {
+            return Err(anyhow!("received invalid block request payload from peer"));
+        }
+        let mut cursor = Cursor::new(&message.payload);
+        let index = cursor.read_u32::<BigEndian>()?;
+        let begin = cursor.read_u32::<BigEndian>()?;
+        let length = cursor.read_u32::<BigEndian>()?;
+        Ok((index, begin, length))
+    }
+
+    /// Sends a REJECT_REQUEST message to decline a peer's block request (BEP 6).
+    pub fn send_reject_request(&mut self, index: u32, begin: u32, length: u32) -> Result<()> {
+        let mut payload = Vec::with_capacity(12);
+        payload.write_u32::<BigEndian>(index)?;
+        payload.write_u32::<BigEndian>(begin)?;
+        payload.write_u32::<BigEndian>(length)?;
+
+        let message = Message::new_with_payload(MESSAGE_REJECT_REQUEST, payload);
+        let encoded = message.serialize()?;
+
+        self.conn
+            .write_all(&encoded)
+            .map_err(|e| anyhow!("could not send MESSAGE_REJECT_REQUEST to peer: {}", e))?;
+        self.conn
+            .flush()
+            .map_err(|e| anyhow!("could not flush MESSAGE_REJECT_REQUEST to peer: {}", e))?;
+
+        debug!(
+            "Send MESSAGE_REJECT_REQUEST for piece {} [{}:{}] to peer {:?}",
+            index,
+            begin,
+            u64::from(begin) + u64::from(length),
+            self.peer.id
+        );
+        Ok(())
+    }
+
     /// Reads and processes the peer's BITFIELD message containing their piece availability.
     ///
     /// The bitfield is a compact representation showing which pieces the peer has.
@@ -921,9 +1066,26 @@ impl Client {
             match message.id {
                 MESSAGE_BITFIELD => {
                     // Update bitfield
+                    self.has_all = false;
                     self.bitfield = message.payload.to_vec();
                     info!("Receive MESSAGE_BITFIELD from peer {:?}", self.peer.id);
                     return Ok(());
+                }
+                MESSAGE_HAVE_ALL if self.supports_fast => {
+                    self.read_have_all(&message)?;
+                    return Ok(());
+                }
+                MESSAGE_HAVE_NONE if self.supports_fast => {
+                    self.read_have_none(&message)?;
+                    return Ok(());
+                }
+                MESSAGE_ALLOWED_FAST if self.supports_fast => {
+                    let _ = self.read_allowed_fast(&message);
+                    continue;
+                }
+                MESSAGE_SUGGEST_PIECE if self.supports_fast => {
+                    let _ = self.read_suggest_piece(&message);
+                    continue;
                 }
                 MESSAGE_EXTENDED => {
                     // Skip extension messages (handshake, etc.) - we don't need them for regular downloads

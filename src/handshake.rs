@@ -35,6 +35,7 @@
 //!
 //! The 8 reserved bytes are used to negotiate protocol extensions:
 //! - Bit 20 (byte 5, bit 4): Extension protocol support (BEP 10)
+//! - Bit 2 (byte 7, bit 2): Fast extension support (BEP 6)
 //!
 //! ## Security Considerations
 //!
@@ -84,9 +85,10 @@ impl Handshake {
         let pstr = String::from(PROTOCOL_ID).into_bytes();
         // Get pstrlen
         let pstrlen = pstr.len();
-        // Get reserved - set bit 20 (byte 5, bit 4) for extension protocol (BEP 10)
+        // Set reserved bits: extension protocol (BEP 10) and fast extension (BEP 6)
         let mut reserved: Vec<u8> = vec![0; 8];
         reserved[5] |= 0x10;
+        reserved[7] |= 0x04;
 
         Handshake {
             pstrlen,
@@ -100,6 +102,11 @@ impl Handshake {
     /// Returns true if this handshake indicates extension protocol support (BEP 10).
     pub fn supports_extensions(&self) -> bool {
         self.reserved.len() > 5 && (self.reserved[5] & 0x10) != 0
+    }
+
+    /// Returns true if this handshake indicates fast extension support (BEP 6).
+    pub fn supports_fast(&self) -> bool {
+        self.reserved.len() > 7 && (self.reserved[7] & 0x04) != 0
     }
 
     /// Serializes the handshake into a byte vector for network transmission.
