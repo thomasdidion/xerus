@@ -190,17 +190,9 @@ impl Worker {
             return false;
         }
 
-        // Send unchoke
-        if client.send_unchoke().is_err() {
-            return false;
-        }
-
-        // Send interested
-        if client.send_interested().is_err() {
-            return false;
-        }
-
-        true
+        // Connections start choked per BEP 3; stay choked because this client
+        // does not serve piece requests, and only express interest in downloading
+        client.send_interested().is_ok()
     }
 
     /// Download pieces from this peer until the download finishes.

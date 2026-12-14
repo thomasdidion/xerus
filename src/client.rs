@@ -762,27 +762,6 @@ impl Client {
         self.choked = true
     }
 
-    /// Sends an UNCHOKE message to the peer.
-    ///
-    /// Signals that we are willing to accept piece requests from this peer.
-    /// In practice, most clients unchoke all peers immediately after handshake.
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` if message is sent successfully, or an error if network send fails.
-    pub fn send_unchoke(&mut self) -> Result<()> {
-        let message: Message = Message::new(MESSAGE_UNCHOKE);
-        let message_encoded = message.serialize()?;
-
-        info!("Send MESSAGE_UNCHOKE to peer {:?}", self.peer.id);
-
-        if self.conn.write(&message_encoded).is_err() {
-            return Err(anyhow!("could not send MESSAGE_UNCHOKE to peer"));
-        }
-
-        Ok(())
-    }
-
     /// Processes an UNCHOKE message from the peer.
     ///
     /// When unchoked, the peer will respond to our piece requests.
