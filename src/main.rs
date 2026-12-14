@@ -10,6 +10,7 @@
 //! - Multi-peer concurrent downloading
 //! - Piece verification with SHA-1 hashing
 //! - Progress tracking with visual progress bar
+//! - Selective download of the files of a multi-file torrent
 //! - Robust error handling and reconnection logic
 //!
 //! ## Usage
@@ -17,6 +18,8 @@
 //! ```bash
 //! xerus <torrent_file> -o <output_file>
 //! xerus "<magnet_link>" -o <output_file>
+//! xerus <torrent_file> --list-files
+//! xerus <torrent_file> --files "*.iso" -o <directory>
 //! ```
 //!
 //! ## Architecture
@@ -39,16 +42,12 @@ mod torrent;
 mod tracker;
 mod worker;
 
-use std::fs::File;
-use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
 use torrent::*;
-
-// Chunk size used when extracting files from the part file
-const COPY_CHUNK_SIZE: usize = 1024 * 1024;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -63,6 +62,15 @@ struct Args {
     /// Output filename (defaults to name from torrent)
     #[arg(short = 'o', long)]
     output: Option<String>,
+
+    /// Only download the files matching this pattern: an index list (1,3,5-7)
+    /// or a name with * wildcards (*.iso)
+    #[arg(long = "files", value_name = "PATTERN")]
+    files: Vec<String>,
+
+    /// List the files of the torrent and exit
+    #[arg(long)]
+    list_files: bool,
 }
 
 /// Sanitize a filename to prevent path traversal and basic issues.
@@ -74,48 +82,7 @@ fn sanitize_filename(filename: &str) -> String {
     safe_component(filename).unwrap_or_else(|| "download".to_string())
 }
 
-/// Path of one file inside the destination directory.
-///
-/// # Arguments
-///
-/// * `base_dir` - Directory the download is written into.
-/// * `components` - Path components of the file, from the torrent metadata.
-fn file_path_within(base_dir: &Path, components: &[String]) -> Result<PathBuf> {
-    let mut file_path = base_dir.to_path_buf();
-    for component in components {
-        let safe = safe_component(component)
-            .ok_or_else(|| anyhow!("torrent contains an unsafe path component: {:?}", component))?;
-        file_path.push(safe);
-    }
-
-    // Defence in depth: the joined path must stay under the destination
-    if !file_path.starts_with(base_dir) {
-        return Err(anyhow!(
-            "file path '{}' escapes the destination directory",
-            file_path.display()
-        ));
-    }
-
-    Ok(file_path)
-}
-
-fn run(args: Args) -> Result<()> {
-    // The part file and the finished download are written into the directory the
-    // output path names: refuse before any network work when it is missing,
-    // creating it is the caller's job
-    let output_dir = args
-        .output
-        .as_deref()
-        .and_then(|output| Path::new(output).parent())
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !output_dir.is_dir() {
-        return Err(anyhow!(
-            "output directory '{}' does not exist",
-            output_dir.display()
-        ));
-    }
-
+fn run(args: &Args) -> Result<()> {
     let input = args.torrent.trim().to_lowercase();
 
     let mut torrent = Torrent::new();
@@ -130,47 +97,59 @@ fn run(args: Args) -> Result<()> {
         torrent.open_torrent(PathBuf::from(file_path))?;
     }
 
-    // Resolve the destination before downloading: the part file lives beside it,
-    // and an existing download is refused before any bytes are fetched
-    let destination = destination_path(&torrent, args.output.as_deref());
-    let part_dir = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    // Selection runs before any download work, so a pattern that names nothing
+    // fails while nothing has been written yet
+    torrent.select_files(&args.files)?;
 
-    if destination.exists() && !confirm_overwrite(&destination.display().to_string())? {
-        println!("Download cancelled.");
+    // Listing only reads the metadata: no destination, no prompt, no download
+    if args.list_files {
+        print_files(&torrent, !args.files.is_empty());
         return Ok(());
     }
 
-    torrent.set_output_dir(part_dir);
-
-    // Download into a sparse part file next to the destination
-    torrent.download()?;
-
-    // Publish the download: a single file is moved into place, a multi-file
-    // torrent is written out file by file
-    let part_path = torrent.part_file_path();
-    if torrent.is_multi_file() {
-        write_multi_file(&torrent, &part_path, &destination)?;
-        std::fs::remove_file(&part_path).map_err(|e| {
-            anyhow!(
-                "could not remove partial file '{}': {}",
-                part_path.display(),
-                e
-            )
-        })?;
-    } else {
-        std::fs::rename(&part_path, &destination).map_err(|e| {
-            anyhow!(
-                "could not move '{}' to '{}': {}",
-                part_path.display(),
-                destination.display(),
-                e
-            )
-        })?;
+    // The download is written into the directory the output path names: refuse
+    // before any network work when it is missing, creating it is the caller's job
+    let output_dir = args
+        .output
+        .as_deref()
+        .and_then(|output| Path::new(output).parent())
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !output_dir.is_dir() {
+        return Err(anyhow!(
+            "output directory '{}' does not exist",
+            output_dir.display()
+        ));
     }
+
+    // Resolve the destination before downloading: the part files live beside it,
+    // and a finished file is only replaced after the user agrees
+    let destination = destination_path(&torrent, args.output.as_deref());
+    torrent.set_destination(destination.clone());
+
+    // A .part file means an earlier run of this command was interrupted, and
+    // this one resumes it: only a file finished by an earlier run is worth
+    // asking about
+    if !torrent.has_partial_files()? {
+        let existing = torrent.existing_targets()?;
+        if let Some(first) = existing.first() {
+            let label = if existing.len() == 1 {
+                first.display().to_string()
+            } else {
+                format!(
+                    "{} (and {} other file(s))",
+                    first.display(),
+                    existing.len() - 1
+                )
+            };
+            if !confirm_overwrite(&label)? {
+                println!("Download cancelled.");
+                return Ok(());
+            }
+        }
+    }
+
+    torrent.download()?;
 
     println!("Saved in \"{}\".", destination.display());
 
@@ -185,53 +164,39 @@ fn destination_path(torrent: &Torrent, output: Option<&str>) -> PathBuf {
     }
 }
 
-/// Writes every file of a multi-file torrent out of the part file.
+/// Print the files of the torrent, one `index<TAB>size<TAB>path` per line.
 ///
 /// # Arguments
 ///
-/// * `torrent` - Torrent being written.
-/// * `part_path` - Part file holding the complete torrent.
-/// * `base_dir` - Directory the files are written into.
-fn write_multi_file(torrent: &Torrent, part_path: &Path, base_dir: &Path) -> Result<()> {
-    let mut part = File::open(part_path)
-        .map_err(|e| anyhow!("could not open '{}': {}", part_path.display(), e))?;
-
-    // Create base directory
-    std::fs::create_dir_all(base_dir)
-        .map_err(|e| anyhow!("could not create directory '{}': {}", base_dir.display(), e))?;
-
-    let mut chunk = vec![0u8; COPY_CHUNK_SIZE];
-    let mut offset: u64 = 0;
-    for file_info in torrent.files() {
-        // Build file path from path components, refusing anything that could
-        // escape the destination directory
-        let file_path = file_path_within(base_dir, &file_info.path)?;
-
-        // Create parent directories if needed
-        if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| anyhow!("could not create directory '{}': {}", parent.display(), e))?;
+/// * `torrent` - Torrent whose files are listed.
+/// * `show_selection` - Whether to mark the selected files with a leading `*`.
+fn print_files(torrent: &Torrent, show_selection: bool) {
+    if torrent.is_multi_file() {
+        for (index, file) in torrent.files().iter().enumerate() {
+            let prefix = if show_selection && file.selected {
+                "*"
+            } else {
+                ""
+            };
+            println!(
+                "{}{}\t{}\t{}",
+                prefix,
+                index,
+                file.length,
+                file.display_path()
+            );
         }
-
-        // Stream this file's byte range out of the part file
-        let mut output_file = File::create(&file_path)
-            .map_err(|e| anyhow!("could not create file '{}': {}", file_path.display(), e))?;
-        part.seek(SeekFrom::Start(offset))?;
-        let mut remaining = file_info.length;
-        while remaining > 0 {
-            let take = remaining.min(COPY_CHUNK_SIZE as u64) as usize;
-            part.read_exact(&mut chunk[..take])
-                .map_err(|e| anyhow!("could not read from '{}': {}", part_path.display(), e))?;
-            output_file
-                .write_all(&chunk[..take])
-                .map_err(|e| anyhow!("could not write to file '{}': {}", file_path.display(), e))?;
-            remaining -= take as u64;
-        }
-
-        offset += file_info.length;
+        return;
     }
 
-    Ok(())
+    // A single-file torrent is file 0, named after the torrent
+    let prefix = if show_selection { "*" } else { "" };
+    println!(
+        "{}0\t{}\t{}",
+        prefix,
+        torrent.length(),
+        sanitize_filename(torrent.name())
+    );
 }
 
 /// Prompts user to confirm overwriting existing file/directory.
@@ -274,7 +239,7 @@ fn main() {
     // Parse arguments
     let args = Args::parse();
 
-    if let Err(error) = run(args) {
+    if let Err(error) = run(&args) {
         eprintln!("Error: {}", error);
         std::process::exit(1);
     }

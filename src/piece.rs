@@ -221,6 +221,17 @@ impl DownloadState {
             done.store(true, Ordering::Relaxed);
         }
     }
+
+    /// Mark piece `index` as missing again, so it is fetched once more.
+    ///
+    /// A piece read from a finished file that turns out not to hash is kept
+    /// nowhere the download can trust, and the file holding it is written
+    /// again.
+    pub fn clear_completed(&self, index: u32) {
+        if let Some(done) = self.completed.get(index as usize) {
+            done.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 impl PieceResult {

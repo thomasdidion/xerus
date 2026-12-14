@@ -48,7 +48,7 @@ use serde_bencode::de;
 use serde_bytes::ByteBuf;
 use sha1::{Digest, Sha1};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -88,6 +88,9 @@ const MAX_PIECES: usize = 1_048_576;
 const MAX_FILES: usize = 100_000;
 // Worker threads running at once, one per peer: refills stop here
 const MAX_WORKERS: usize = 200;
+// Maximum number of `.part` files kept open for writing at once, leaving
+// headroom for peer sockets under default OS file-descriptor limits
+const MAX_OPEN_PART_FILES: usize = 64;
 
 /// Represents a BitTorrent torrent and manages the download process.
 ///
@@ -96,8 +99,23 @@ const MAX_WORKERS: usize = 200;
 pub struct FileInfo {
     /// Size of this file in bytes
     pub length: u64,
+    /// Byte offset of this file in the torrent's data
+    pub offset: u64,
     /// Path components for this file (e.g., ["dir", "subdir", "file.txt"])
     pub path: Vec<String>,
+    /// Whether the file is part of the download
+    pub selected: bool,
+}
+
+impl FileInfo {
+    /// Path shown to the user, sanitised the same way as on disk.
+    pub fn display_path(&self) -> String {
+        self.path
+            .iter()
+            .filter_map(|component| safe_component(component))
+            .collect::<Vec<String>>()
+            .join("/")
+    }
 }
 
 /// Clean a single path component, rejecting anything that could escape the
@@ -128,6 +146,125 @@ pub fn safe_component(component: &str) -> Option<String> {
     Some(cleaned)
 }
 
+/// Path of one file inside the destination directory.
+///
+/// # Arguments
+///
+/// * `base_dir` - Directory the download is written into.
+/// * `components` - Path components of the file, from the torrent metadata.
+fn file_path_within(base_dir: &Path, components: &[String]) -> Result<PathBuf> {
+    let mut file_path = base_dir.to_path_buf();
+    for component in components {
+        let safe = safe_component(component)
+            .ok_or_else(|| anyhow!("torrent contains an unsafe path component: {:?}", component))?;
+        file_path.push(safe);
+    }
+
+    // Defence in depth: the joined path must stay under the destination and
+    // must not traverse any symlink inside it
+    if !file_path.starts_with(base_dir) {
+        return Err(anyhow!(
+            "file path '{}' escapes the destination directory",
+            file_path.display()
+        ));
+    }
+    for path in file_path.ancestors().take_while(|path| *path != base_dir) {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(anyhow!(
+                "file path '{}' traverses symlink '{}'",
+                file_path.display(),
+                path.display()
+            ));
+        }
+    }
+
+    Ok(file_path)
+}
+
+/// Whether a `--files` pattern is a list of file indices, e.g. `1,3,5-7`.
+fn is_index_pattern(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && pattern
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+}
+
+/// Expand a file index list into the indices it names.
+///
+/// # Arguments
+///
+/// * `pattern` - Index list such as `0` or `1,3,5-7`.
+/// * `nb_files` - Number of files the indices have to stay within.
+fn parse_index_pattern(pattern: &str, nb_files: usize) -> Result<Vec<usize>> {
+    let index = |value: &str| -> Result<usize> {
+        value.parse::<usize>().map_err(|_| {
+            anyhow!(
+                "--files '{}' is not a valid file index: '{}'",
+                pattern,
+                value
+            )
+        })
+    };
+
+    let mut indices = Vec::new();
+    for part in pattern.split(',') {
+        let (start, end) = part.split_once('-').unwrap_or((part, part));
+        let (start, end) = (index(start)?, index(end)?);
+        if start > end {
+            return Err(anyhow!(
+                "--files '{}': range {}-{} runs backwards",
+                pattern,
+                start,
+                end
+            ));
+        }
+        if end >= nb_files {
+            return Err(anyhow!(
+                "--files '{}': file {} is out of range, the torrent has {} file(s)",
+                pattern,
+                end,
+                nb_files
+            ));
+        }
+        indices.extend(start..=end);
+    }
+
+    Ok(indices)
+}
+
+/// Case-insensitive `*` wildcard match: every other character is literal.
+///
+/// # Arguments
+///
+/// * `pattern` - Lowercased pattern, `*` standing for any run of characters.
+/// * `text` - Lowercased text to match.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+
+    // The first part anchors at the start of the text, the last at its end
+    let Some(mut rest) = text.strip_prefix(parts[0]) else {
+        return false;
+    };
+    let last = parts[parts.len() - 1];
+    let Some(tail) = rest.strip_suffix(last) else {
+        return false;
+    };
+    rest = tail;
+
+    // Each part in between has to appear, in order
+    for part in &parts[1..parts.len() - 1] {
+        let Some(found) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[found + part.len()..];
+    }
+
+    true
+}
+
 /// Contains all metadata from the torrent file and coordinates the download
 /// from peer discovery through file assembly.
 #[derive(Default, Clone)]
@@ -150,8 +287,11 @@ pub struct Torrent {
     peers: Vec<Peer>,
     /// File list for multi-file torrents (empty for single-file)
     files: Vec<FileInfo>,
-    /// Directory the finished download and its partial file live in
-    output_dir: PathBuf,
+    /// Whether the torrent lists its files, rather than carrying one file
+    multi_file: bool,
+    /// Path the download is written to: the output file of a single-file
+    /// torrent, or the directory of a multi-file one
+    destination: PathBuf,
     /// DHT handle, kept for the download to look for more peers when the ones
     /// it holds go quiet
     dht: Option<Arc<Dht>>,
@@ -160,15 +300,8 @@ pub struct Torrent {
 }
 
 /// How a stalled download is picked up again, for its error message.
-///
-/// # Arguments
-///
-/// * `part_path` - Part file the verified pieces were kept in.
-fn resume_hint(part_path: &Path) -> String {
-    format!(
-        "verified pieces are kept in '{}', run the same command again to resume",
-        part_path.display()
-    )
+fn resume_hint() -> &'static str {
+    "verified pieces are kept in .part files, run the same command again to resume"
 }
 
 /// Tells the workers to stop when dropped, so they exit whichever way the
@@ -181,6 +314,219 @@ impl Drop for StopWorkers<'_> {
     }
 }
 
+/// One selected file the download writes to, and its `.part` beside it.
+struct FileSlot {
+    /// Path the file is published at once every piece verified
+    final_path: PathBuf,
+    /// Sparse file the pieces are written into first
+    part_path: PathBuf,
+    /// Byte offset of this file in the torrent's data
+    offset: u64,
+    /// Size of this file in bytes
+    length: u64,
+    /// Set when the file is complete at its final path, from this run or an
+    /// earlier one
+    finalized: bool,
+    /// Wanted pieces this file still waits for, kept while it is not finalized
+    remaining_pieces: u32,
+}
+
+impl FileSlot {
+    /// A slot for `length` bytes at `offset`, written at `final_path`.
+    fn new(final_path: PathBuf, offset: u64, length: u64) -> Self {
+        FileSlot {
+            part_path: part_path_for(&final_path),
+            final_path,
+            offset,
+            length,
+            finalized: false,
+            remaining_pieces: 0,
+        }
+    }
+}
+
+/// Bounded cache of open `.part` write handles, keyed by slot index.
+struct PartHandleCache {
+    open: HashMap<usize, File>,
+}
+
+impl PartHandleCache {
+    fn new() -> Self {
+        Self {
+            open: HashMap::new(),
+        }
+    }
+
+    fn get_mut(&mut self, slot_index: usize, path: &Path) -> Result<&mut File> {
+        if !self.open.contains_key(&slot_index) {
+            if self.open.len() >= MAX_OPEN_PART_FILES
+                && let Some(&evict) = self.open.keys().next()
+            {
+                self.open.remove(&evict);
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(|e| anyhow!("could not open '{}': {}", path.display(), e))?;
+            self.open.insert(slot_index, file);
+        }
+        Ok(self.open.get_mut(&slot_index).expect("just inserted"))
+    }
+
+    fn take(&mut self, slot_index: usize, path: &Path) -> Result<File> {
+        if let Some(file) = self.open.remove(&slot_index) {
+            return Ok(file);
+        }
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| anyhow!("could not open '{}': {}", path.display(), e))
+    }
+}
+
+/// Flush a completed `.part` file and atomically rename it into place.
+fn publish_slot(slot: &mut FileSlot, part_file: File) -> Result<()> {
+    part_file.sync_data()?;
+    drop(part_file);
+    std::fs::rename(&slot.part_path, &slot.final_path).map_err(|e| {
+        anyhow!(
+            "could not move '{}' to '{}': {}",
+            slot.part_path.display(),
+            slot.final_path.display(),
+            e
+        )
+    })?;
+    slot.finalized = true;
+    Ok(())
+}
+
+/// `<path>.part`: the partial file written beside `path`.
+fn part_path_for(path: &Path) -> PathBuf {
+    let mut part_path = path.as_os_str().to_os_string();
+    part_path.push(".part");
+    PathBuf::from(part_path)
+}
+
+/// Create the directory `path` is written into.
+fn create_parent(path: &Path) -> Result<()> {
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(parent)
+        .map_err(|e| anyhow!("could not create directory '{}': {}", parent.display(), e))
+}
+
+/// One slice of a piece overlapping a selected file.
+struct Segment {
+    /// Index into the `slots` slice
+    slot: usize,
+    /// Byte offset inside that file
+    local: u64,
+    /// Number of overlapping bytes
+    length: u64,
+}
+
+/// Slots holding the bytes of `[start, end)`; empty for a piece of unselected
+/// files alone.
+fn piece_segments(slots: &[FileSlot], start: u64, end: u64) -> Vec<Segment> {
+    let first = slots.partition_point(|slot| slot.offset + slot.length <= start);
+    let mut segments = Vec::with_capacity(2);
+    for (index, slot) in slots.iter().enumerate().skip(first) {
+        if slot.offset >= end {
+            break;
+        }
+        let segment_start = slot.offset.max(start);
+        let segment_end = (slot.offset + slot.length).min(end);
+        if segment_end > segment_start {
+            segments.push(Segment {
+                slot: index,
+                local: segment_start - slot.offset,
+                length: segment_end - segment_start,
+            });
+        }
+    }
+    segments
+}
+
+/// Whether `segments` cover `[start, end)` without a gap: a piece reaching into
+/// an unselected file is only partly covered.
+fn fully_covered(slots: &[FileSlot], segments: &[Segment], start: u64, end: u64) -> bool {
+    let mut cursor = start;
+    for segment in segments {
+        if slots[segment.slot].offset + segment.local != cursor {
+            return false;
+        }
+        cursor += segment.length;
+    }
+    cursor == end
+}
+
+/// Read a piece out of the files holding it, laid out as the piece is.
+fn read_piece(
+    slots: &[FileSlot],
+    segments: &[Segment],
+    start: u64,
+    length: u64,
+) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; usize::try_from(length).ok()?];
+    for segment in segments {
+        let slot = &slots[segment.slot];
+        let path = if slot.finalized {
+            &slot.final_path
+        } else {
+            &slot.part_path
+        };
+        let mut file = File::open(path).ok()?;
+        if file.metadata().ok()?.len() < segment.local + segment.length {
+            return None;
+        }
+        file.seek(SeekFrom::Start(segment.local)).ok()?;
+        let begin = usize::try_from(slot.offset + segment.local - start).ok()?;
+        let end = begin + usize::try_from(segment.length).ok()?;
+        file.read_exact(&mut buffer[begin..end]).ok()?;
+    }
+    Some(buffer)
+}
+
+/// Write a verified piece into its selected `.part` files and rename any file
+/// whose last piece just landed.
+fn write_and_publish_piece(
+    slots: &mut [FileSlot],
+    handles: &mut PartHandleCache,
+    segments: &[Segment],
+    piece_start: u64,
+    data: &[u8],
+) -> Result<()> {
+    for segment in segments {
+        let slot = &slots[segment.slot];
+        if slot.finalized {
+            continue;
+        }
+        let part_file = handles.get_mut(segment.slot, &slot.part_path)?;
+        let begin = usize::try_from(slot.offset + segment.local - piece_start)?;
+        let end = begin + usize::try_from(segment.length)?;
+        part_file.seek(SeekFrom::Start(segment.local))?;
+        part_file.write_all(&data[begin..end])?;
+    }
+
+    for segment in segments {
+        let slot = &mut slots[segment.slot];
+        if slot.finalized || slot.remaining_pieces == 0 {
+            continue;
+        }
+        slot.remaining_pieces -= 1;
+        if slot.remaining_pieces > 0 {
+            continue;
+        }
+        let part_file = handles.take(segment.slot, &slot.part_path)?;
+        publish_slot(slot, part_file)?;
+    }
+
+    Ok(())
+}
 /// Single file entry in multi-file torrent.
 #[derive(Deserialize)]
 struct BencodeFile {
@@ -229,6 +575,9 @@ struct BencodeTorrent {
 impl BencodeInfo {
     /// Calculates total length from either single-file length or multi-file sum.
     fn total_length(&self) -> Result<u64> {
+        if self.length.is_some() && self.files.is_some() {
+            return Err(anyhow!("torrent has both length and files"));
+        }
         if let Some(length) = self.length {
             Ok(length)
         } else if let Some(ref files) = self.files {
@@ -243,17 +592,27 @@ impl BencodeInfo {
     }
 
     /// Returns file list for multi-file torrents, empty for single-file.
-    fn file_list(&self) -> Vec<FileInfo> {
-        match &self.files {
-            Some(files) => files
-                .iter()
-                .map(|f| FileInfo {
-                    length: f.length,
-                    path: f.path.clone(),
-                })
-                .collect(),
-            None => Vec::new(),
+    ///
+    /// The offset of each file in the torrent's data is summed up once here.
+    fn file_list(&self) -> Result<Vec<FileInfo>> {
+        let Some(files) = &self.files else {
+            return Ok(Vec::new());
+        };
+        let mut offset = 0u64;
+        let mut list = Vec::with_capacity(files.len());
+        for f in files {
+            let next_offset = offset
+                .checked_add(f.length)
+                .ok_or_else(|| anyhow!("torrent file sizes overflow"))?;
+            list.push(FileInfo {
+                length: f.length,
+                offset,
+                path: f.path.clone(),
+                selected: true,
+            });
+            offset = next_offset;
         }
+        Ok(list)
     }
 
     /// Reject a multi-file torrent whose file count exceeds `MAX_FILES`.
@@ -341,14 +700,82 @@ impl Torrent {
         &self.name
     }
 
+    /// Total size of the torrent's data in bytes.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
     /// Returns true if this is a multi-file torrent.
     pub fn is_multi_file(&self) -> bool {
-        !self.files.is_empty()
+        self.multi_file
     }
 
     /// Returns the list of files for multi-file torrents.
     pub fn files(&self) -> &[FileInfo] {
         &self.files
+    }
+
+    /// Pick the files to download from `--files` patterns.
+    ///
+    /// A pattern is either a list of file indices (`1,3,5-7`) or a
+    /// case-insensitive name with `*` wildcards (`*.iso`, `dir/*`), matched
+    /// against the file path inside the torrent and against its name. Without
+    /// patterns every file is kept.
+    ///
+    /// # Arguments
+    ///
+    /// * `patterns` - Patterns from the command line.
+    pub fn select_files(&mut self, patterns: &[String]) -> Result<()> {
+        if patterns.is_empty() {
+            return Ok(());
+        }
+
+        // A single-file torrent is file 0, named after the torrent
+        if !self.multi_file {
+            for pattern in patterns {
+                let matched = if is_index_pattern(pattern) {
+                    !parse_index_pattern(pattern, 1)?.is_empty()
+                } else {
+                    wildcard_match(&pattern.to_lowercase(), &self.name.to_lowercase())
+                };
+                if !matched {
+                    return Err(anyhow!("--files '{}' matched no files", pattern));
+                }
+            }
+            return Ok(());
+        }
+
+        for file in &mut self.files {
+            file.selected = false;
+        }
+        for pattern in patterns {
+            let mut matched = 0;
+            if is_index_pattern(pattern) {
+                for index in parse_index_pattern(pattern, self.files.len())? {
+                    self.files[index].selected = true;
+                    matched += 1;
+                }
+            } else {
+                let pattern = pattern.to_lowercase();
+                for file in &mut self.files {
+                    let path = file.display_path().to_lowercase();
+                    let name = file
+                        .path
+                        .last()
+                        .map(|name| name.to_lowercase())
+                        .unwrap_or_default();
+                    if wildcard_match(&pattern, &path) || wildcard_match(&pattern, &name) {
+                        file.selected = true;
+                        matched += 1;
+                    }
+                }
+            }
+            if matched == 0 {
+                return Err(anyhow!("--files '{}' matched no files", pattern));
+            }
+        }
+
+        Ok(())
     }
 
     /// Open torrent.
@@ -406,7 +833,8 @@ impl Torrent {
         self.length = bencode.info.total_length()?;
         self.check_layout()?;
         self.name = bencode.info.name.to_owned();
-        self.files = bencode.info.file_list();
+        self.multi_file = bencode.info.files.is_some();
+        self.files = bencode.info.file_list()?;
         self.check_paths()?;
 
         // Peers are looked up by download, once the part file shows any are needed
@@ -486,7 +914,8 @@ impl Torrent {
         self.piece_length = info.piece_length;
         self.length = info.total_length()?;
         self.check_layout()?;
-        self.files = info.file_list();
+        self.multi_file = info.files.is_some();
+        self.files = info.file_list()?;
         self.check_paths()?;
         // Prefer the SHA-1-verified name from metadata over the unverified `dn=` hint
         if !info.name.is_empty() {
@@ -593,46 +1022,133 @@ impl Torrent {
     }
 
     /// Download torrent.
-    /// Verified pieces are written straight into a sparse part file in the output
-    /// directory, so progress survives a stall, a kill or a crash. Memory holds
-    /// one piece per worker downloading: queued and finished pieces stay on
-    /// disk. The part file is left in place for the caller to publish.
+    ///
+    /// Only the selected files are written, each into a sparse `<file>.part`
+    /// beside it: a file is renamed into place as soon as its last piece
+    /// verifies, so finished files survive a stall, a kill or a crash and the
+    /// same command picks up where it stopped. Memory holds one piece per
+    /// worker downloading: queued and finished pieces stay on disk.
     pub fn download(&mut self) -> Result<()> {
-        println!(
-            "Downloading {:?} ({:?} pieces)",
-            self.name,
-            self.pieces_hashes.len(),
-        );
-
         // Shared with every worker: endgame flag, received bytes, completed pieces
         let state = Arc::new(DownloadState::new(self.pieces_hashes.len()));
         // However this function returns, the workers hang up and exit
         let _stop_workers = StopWorkers(&state);
 
-        // Resume from the part file: re-hash each piece to find verified ones
-        let part_path = self.part_file_path();
-        let mut resumed = 0;
-        if let Some(mut existing) = Self::open_resumable(&part_path, self.length) {
-            let mut piece_buf = vec![0u8; self.piece_length as usize];
-            for (i, piece_hash) in self.pieces_hashes.iter().enumerate() {
-                let begin = self.get_piece_offset(i as u32);
-                let plen = self.get_piece_length(i as u32)? as usize;
-                existing.seek(SeekFrom::Start(begin))?;
-                if existing.read_exact(&mut piece_buf[..plen]).is_err() {
-                    break;
-                }
-                if Sha1::digest(&piece_buf[..plen]).as_slice() == piece_hash.as_slice() {
-                    state.mark_completed(i as u32);
-                    resumed += 1;
-                }
+        // One slot per selected file, in torrent order
+        let mut slots = self.build_slots()?;
+
+        // An empty file needs no pieces: create it and drop it from the slots
+        for slot in slots.iter().filter(|slot| slot.length == 0) {
+            create_parent(&slot.final_path)?;
+            File::create(&slot.final_path).map_err(|e| {
+                anyhow!(
+                    "could not create file '{}': {}",
+                    slot.final_path.display(),
+                    e
+                )
+            })?;
+        }
+        slots.retain(|slot| slot.length > 0);
+
+        // Pieces holding bytes of a selected file. A piece straddling a selected
+        // and an unselected file is wanted all the same: it carries bytes of
+        // both, and the ones outside the selection are dropped when writing
+        let mut wanted = vec![false; self.pieces_hashes.len()];
+        let mut wanted_count = 0usize;
+        let mut wanted_bytes = 0u64;
+        for (index, flag) in wanted.iter_mut().enumerate() {
+            let start = self.get_piece_offset(index as u32);
+            let end = start + u64::from(self.get_piece_length(index as u32)?);
+            // The slots are sorted by offset: the first one ending past the
+            // piece start tells whether any file holds bytes of the piece
+            let first = slots.partition_point(|slot| slot.offset + slot.length <= start);
+            if slots.get(first).is_some_and(|slot| slot.offset < end) {
+                *flag = true;
+                wanted_count += 1;
+                wanted_bytes += end - start;
             }
         }
+
+        // Nothing to fetch: the selection was all empty files
+        if wanted_count == 0 {
+            return Ok(());
+        }
+
+        // Say how much of the torrent this run fetches: a selection downloads a
+        // subset of the pieces
+        if wanted_count == self.pieces_hashes.len() {
+            println!("Downloading {:?} ({} pieces)", self.name, wanted_count);
+        } else {
+            println!(
+                "Downloading {:?} ({} of {} pieces)",
+                self.name,
+                wanted_count,
+                self.pieces_hashes.len()
+            );
+        }
+
+        let resumed = self.verify_existing_slots(&mut slots, &wanted, &state)?;
         if resumed > 0 {
             info!("Resuming download: {} pieces already verified", resumed);
         }
 
+        // Pieces each file still waits for. One whose pieces all came back from
+        // its .part file is finished, and is published before anything is asked
+        // of the swarm
+        let mut remaining_pieces = vec![0u32; slots.len()];
+        for (index, flag) in wanted.iter().enumerate() {
+            if !*flag {
+                continue;
+            }
+            let piece = index as u32;
+            if state.is_completed(piece) {
+                continue;
+            }
+            let start = self.get_piece_offset(piece);
+            let end = start + u64::from(self.get_piece_length(piece)?);
+            for segment in piece_segments(&slots, start, end) {
+                if !slots[segment.slot].finalized {
+                    remaining_pieces[segment.slot] += 1;
+                }
+            }
+        }
+        for (slot, remaining) in slots.iter_mut().zip(remaining_pieces) {
+            if slot.finalized {
+                continue;
+            }
+            slot.remaining_pieces = remaining;
+            if remaining > 0 {
+                continue;
+            }
+            // Every piece is verified in the .part file: publish it as it is
+            let part_file = OpenOptions::new()
+                .write(true)
+                .open(&slot.part_path)
+                .map_err(|e| anyhow!("could not open '{}': {}", slot.part_path.display(), e))?;
+            publish_slot(slot, part_file)?;
+        }
+
+        // Everything selected is already verified and published on disk
+        if resumed == wanted_count {
+            return Ok(());
+        }
+
+        // Pre-create and size each sparse `.part` file without holding all file
+        // descriptors open simultaneously (handles are cached on demand below)
+        for slot in slots.iter().filter(|slot| !slot.finalized) {
+            create_parent(&slot.final_path)?;
+            let part_file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&slot.part_path)
+                .map_err(|e| anyhow!("could not open '{}': {}", slot.part_path.display(), e))?;
+            part_file.set_len(slot.length)?;
+        }
+        let mut part_handles = PartHandleCache::new();
+
         // A magnet link already found peers to fetch its metadata
-        if resumed < self.pieces_hashes.len() && self.peers.is_empty() {
+        if self.peers.is_empty() {
             let peer_id = self.peer_id.clone();
             self.discover_peers(&peer_id)?;
         }
@@ -643,10 +1159,10 @@ impl Torrent {
         // Create result pieces channel
         let result_chan: (Sender<PieceResult>, Receiver<PieceResult>) = unbounded();
 
-        // Create and send pieces to work channel
+        // Create and send pieces to work channel, wanted ones only
         for (index, piece_hash) in self.pieces_hashes.iter().enumerate() {
-            // Skip pieces already verified from a previous partial download
-            if state.is_completed(index as u32) {
+            // Skip pieces no selected file holds, and ones already verified
+            if !wanted[index] || state.is_completed(index as u32) {
                 continue;
             }
             // Create piece
@@ -681,8 +1197,8 @@ impl Torrent {
         let mut peer_lookup: Option<Receiver<Vec<Peer>>> = None;
         let mut last_peer_lookup = Instant::now();
 
-        // Create progress bar
-        let pb = ProgressBar::new(self.length);
+        // Create progress bar, counting the bytes of the wanted pieces only
+        let pb = ProgressBar::new(wanted_bytes);
         pb.set_style(
             ProgressStyle::default_bar()
                 .template(
@@ -694,23 +1210,15 @@ impl Torrent {
 
         // On resume, start the progress bar at the bytes already verified
         let mut resumed_bytes: u64 = 0;
-        for i in 0..self.pieces_hashes.len() as u32 {
-            if state.is_completed(i) {
-                resumed_bytes += u64::from(self.get_piece_length(i)?);
+        for (index, flag) in wanted.iter().enumerate() {
+            if *flag && state.is_completed(index as u32) {
+                resumed_bytes += u64::from(self.get_piece_length(index as u32)?);
             }
         }
         pb.inc(resumed_bytes);
 
         // Build torrent
         let mut nb_pieces_downloaded = resumed;
-        // Sparse part file holding the verified pieces; opened WITHOUT truncating
-        // so a resumed part keeps the pieces it already has
-        let mut part_writer = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&part_path)?;
-        part_writer.set_len(self.length)?;
         // Received bytes as of the last stall window
         let mut bytes_at_last_window = state.received_bytes.load(Ordering::Relaxed);
         // Conserve the session across brief stalls on sparse swarms; only abort
@@ -718,7 +1226,7 @@ impl Torrent {
         let mut consecutive_stalls: u32 = 0;
         // Windows in a row without a completed piece, the other way a download stalls
         let mut piece_stalls: u32 = 0;
-        while nb_pieces_downloaded < self.pieces_hashes.len() {
+        while nb_pieces_downloaded < wanted_count {
             // Keep the swarm topped up. The lookup takes seconds, and piece
             // results would pile up in memory if this loop waited for it
             if let Some(lookup) = &peer_lookup {
@@ -746,16 +1254,15 @@ impl Torrent {
                     peer_lookup = self.spawn_peer_lookup();
                 }
             }
-
             // Activate endgame when few pieces remain
-            let remaining = self.pieces_hashes.len() - nb_pieces_downloaded;
+            let remaining = wanted_count - nb_pieces_downloaded;
             if remaining <= ENDGAME_PIECES && !state.endgame.load(Ordering::Relaxed) {
                 state.endgame.store(true, Ordering::Relaxed);
                 warn!("Entering endgame mode: {} pieces remaining", remaining);
                 // Hand every missing piece out again: the tail of a download is
                 // slow because one peer at a time is asked for it, so let several
                 // peers fetch each piece and keep whichever arrives first
-                self.requeue_missing(&state, &work_chan.0);
+                self.requeue_missing(&wanted, &state, &work_chan.0);
             }
 
             // Say how many pieces are left: the bar rounds to 100% long before
@@ -778,8 +1285,8 @@ impl Torrent {
                             "download stalled: no piece completed in {}s ({} of {} done); {}",
                             MAX_PIECE_STALLS as u64 * STALL_WINDOW.as_secs(),
                             nb_pieces_downloaded,
-                            self.pieces_hashes.len(),
-                            resume_hint(&part_path)
+                            wanted_count,
+                            resume_hint()
                         ));
                     }
 
@@ -795,7 +1302,7 @@ impl Torrent {
                         consecutive_stalls = 0;
                         // Hand the missing pieces out again: a piece no live peer
                         // has will otherwise be retried by the same peers forever
-                        self.requeue_missing(&state, &work_chan.0);
+                        self.requeue_missing(&wanted, &state, &work_chan.0);
                         continue;
                     }
                     // The peers in hand may be spent: ask the swarm for
@@ -823,7 +1330,7 @@ impl Torrent {
                             STALL_WINDOW.as_secs(),
                             added
                         );
-                        self.requeue_missing(&state, &work_chan.0);
+                        self.requeue_missing(&wanted, &state, &work_chan.0);
                     }
                     consecutive_stalls += 1;
                     warn!(
@@ -837,13 +1344,13 @@ impl Torrent {
                             "download stalled: no data received in {}s ({} of {} done); {}",
                             MAX_CONSECUTIVE_STALLS as u64 * STALL_WINDOW.as_secs(),
                             nb_pieces_downloaded,
-                            self.pieces_hashes.len(),
-                            resume_hint(&part_path)
+                            wanted_count,
+                            resume_hint()
                         ));
                     }
                     // Nothing arrived: hand the missing pieces out again so
                     // several peers work on each one before giving up
-                    self.requeue_missing(&state, &work_chan.0);
+                    self.requeue_missing(&wanted, &state, &work_chan.0);
                     // Keep the session alive through a transient gap
                     continue;
                 }
@@ -855,58 +1362,165 @@ impl Torrent {
                 continue;
             }
 
-            // Persist the verified piece at its offset in the part file, and
-            // only then count it as done
-            let begin = self.get_piece_offset(piece_result.index);
-            part_writer.seek(SeekFrom::Start(begin))?;
-            part_writer.write_all(&piece_result.data)?;
+            // Persist the verified bytes into the selected `.part` files,
+            // dropping any bytes that land in an unselected file, and publish
+            // any file whose last piece just landed
+            let start = self.get_piece_offset(piece_result.index);
+            let end = start + u64::from(piece_result.length);
+            let segments = piece_segments(&slots, start, end);
+            write_and_publish_piece(
+                &mut slots,
+                &mut part_handles,
+                &segments,
+                start,
+                &piece_result.data,
+            )?;
             state.mark_completed(piece_result.index);
 
             // Update progress bar
-            pb.inc(piece_result.length as u64);
+            pb.inc(u64::from(piece_result.length));
 
             // Update number of pieces downloaded
             nb_pieces_downloaded += 1;
         }
 
-        // Push the finished download to disk; the caller publishes the part file
-        part_writer.sync_all()?;
-
         Ok(())
     }
 
-    /// Set the directory the finished download and its part file live in.
-    ///
-    /// # Arguments
-    ///
-    /// * `dir` - Directory holding the download.
-    pub fn set_output_dir(&mut self, dir: PathBuf) {
-        self.output_dir = dir;
-    }
+    /// Verify already-present finalized and `.part` files on disk, marking
+    /// every matching wanted piece completed and returning how many matched.
+    fn verify_existing_slots(
+        &self,
+        slots: &mut [FileSlot],
+        wanted: &[bool],
+        state: &DownloadState,
+    ) -> Result<usize> {
+        // A file already on disk at its full length may have been finished by
+        // an earlier run: its pieces are still hashed below before trusting it
+        for slot in slots.iter_mut() {
+            slot.finalized = std::fs::metadata(&slot.final_path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == slot.length);
+        }
 
-    /// Path of the sparse partial-download file used for resumability.
-    pub fn part_file_path(&self) -> PathBuf {
-        let hex: String = self
-            .info_hash
+        // Resume from what is on disk: re-hash every wanted piece held there.
+        // A finished file of the right length is hashed too, so a stale or
+        // corrupt one is written again instead of being kept
+        let mut corrupt: Vec<usize> = Vec::new();
+        for (index, flag) in wanted.iter().enumerate() {
+            if !*flag {
+                continue;
+            }
+            let piece = index as u32;
+            let start = self.get_piece_offset(piece);
+            let end = start + u64::from(self.get_piece_length(piece)?);
+            let segments = piece_segments(slots, start, end);
+            // A piece reaching into an unselected file cannot be checked from
+            // what is on disk: it is fetched again
+            if !fully_covered(slots, &segments, start, end) {
+                continue;
+            }
+            // If an overlapping neighbour has no .part yet, the piece is simply
+            // missing — do not blame an already-finalized neighbour for it
+            let Some(buffer) = read_piece(slots, &segments, start, end - start) else {
+                continue;
+            };
+            if Sha1::digest(&buffer).as_slice() == self.pieces_hashes[index].as_slice() {
+                state.mark_completed(piece);
+                continue;
+            }
+            // Only blame finalized files when every segment came from one; an
+            // unfinished .part neighbour with holes simply hasn't fetched this
+            // straddling piece yet
+            if segments.iter().all(|segment| slots[segment.slot].finalized) {
+                for segment in &segments {
+                    if slots[segment.slot].finalized {
+                        slots[segment.slot].finalized = false;
+                        corrupt.push(segment.slot);
+                    }
+                }
+            }
+        }
+
+        // A file found corrupt is replaced whole, holes included, so every piece
+        // it holds is fetched again
+        for slot_index in corrupt {
+            let slot = &slots[slot_index];
+            let piece_length = u64::from(self.piece_length);
+            let first = slot.offset / piece_length;
+            let last = (slot.offset + slot.length - 1) / piece_length;
+            for piece in first..=last {
+                if wanted.get(piece as usize).copied().unwrap_or(false) {
+                    state.clear_completed(piece as u32);
+                }
+            }
+        }
+
+        Ok(wanted
             .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect();
-        self.output_dir.join(format!("{}.part", hex))
+            .enumerate()
+            .filter(|(index, flag)| **flag && state.is_completed(*index as u32))
+            .count())
     }
 
-    /// Open the part file when it matches the expected torrent length.
+    /// One slot per selected file, in torrent order.
+    fn build_slots(&self) -> Result<Vec<FileSlot>> {
+        if !self.multi_file {
+            return Ok(vec![FileSlot::new(
+                self.destination.clone(),
+                0,
+                self.length,
+            )]);
+        }
+
+        let mut slots = Vec::new();
+        for file in self.files.iter().filter(|file| file.selected) {
+            let final_path = file_path_within(&self.destination, &file.path)?;
+            slots.push(FileSlot::new(final_path, file.offset, file.length));
+        }
+        Ok(slots)
+    }
+
+    /// Set the path the download is written to: the output file of a
+    /// single-file torrent, or the directory of a multi-file one.
     ///
     /// # Arguments
     ///
-    /// * `path` - Path of the part file.
-    /// * `length` - Expected total length in bytes.
-    fn open_resumable(path: &Path, length: u64) -> Option<File> {
-        let file = File::open(path).ok()?;
-        let valid = file
-            .metadata()
-            .map(|meta| meta.len() == length)
-            .unwrap_or(false);
-        if valid { Some(file) } else { None }
+    /// * `destination` - Path the download is published at.
+    pub fn set_destination(&mut self, destination: PathBuf) {
+        self.destination = destination;
+    }
+
+    /// Paths the selected files are finalized at.
+    pub fn target_paths(&self) -> Result<Vec<PathBuf>> {
+        if !self.multi_file {
+            return Ok(vec![self.destination.clone()]);
+        }
+        self.files
+            .iter()
+            .filter(|file| file.selected)
+            .map(|file| file_path_within(&self.destination, &file.path))
+            .collect()
+    }
+
+    /// Paths of the selected files already on disk, which the download would
+    /// replace; the caller asks before it does.
+    pub fn existing_targets(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .target_paths()?
+            .into_iter()
+            .filter(|path| path.exists())
+            .collect())
+    }
+
+    /// Whether a selected file still has its `.part` file on disk.
+    ///
+    /// That is what an interrupted download leaves behind, and rerunning the
+    /// same command picks it up: nothing is worth asking about then.
+    pub fn has_partial_files(&self) -> Result<bool> {
+        Ok(self
+            .target_paths()?
+            .iter()
+            .any(|path| part_path_for(path).exists()))
     }
 
     /// Send every piece that has not been received yet to the work channel again,
@@ -916,7 +1530,7 @@ impl Torrent {
     ///
     /// * `state` - Download state telling which pieces are done.
     /// * `work_tx` - Channel the workers take their work from.
-    fn requeue_missing(&self, state: &DownloadState, work_tx: &Sender<PieceWork>) {
+    fn requeue_missing(&self, wanted: &[bool], state: &DownloadState, work_tx: &Sender<PieceWork>) {
         // Pieces from the last requeue are still waiting: at most one copy of each
         // missing piece sits in the queue
         if !work_tx.is_empty() {
@@ -924,7 +1538,7 @@ impl Torrent {
         }
         for (index, piece_hash) in self.pieces_hashes.iter().enumerate() {
             let piece_index = index as u32;
-            if state.is_completed(piece_index) {
+            if !wanted[index] || state.is_completed(piece_index) {
                 continue;
             }
             let Ok(piece_length) = self.get_piece_length(piece_index) else {
@@ -1088,20 +1702,27 @@ impl Torrent {
         Ok(())
     }
 
-    /// Check that every file path in the torrent stays inside the destination.
+    /// Check that every file path in the torrent stays inside the destination,
+    /// and that no two files land on the same path.
     ///
     /// Runs as soon as the file list is read, before any tracker, DHT or peer
-    /// traffic, so a hostile torrent fails with the real reason.
+    /// traffic, so a hostile torrent fails with the real reason. Sanitising a
+    /// component can make two different names equal, and one file would then
+    /// overwrite the other.
     fn check_paths(&self) -> Result<()> {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         for file_info in &self.files {
-            if let Some(bad) = file_info
-                .path
-                .iter()
-                .find(|component| safe_component(component).is_none())
-            {
+            let mut relative = PathBuf::new();
+            for component in &file_info.path {
+                let safe = safe_component(component).ok_or_else(|| {
+                    anyhow!("torrent contains an unsafe path component: {:?}", component)
+                })?;
+                relative.push(safe);
+            }
+            if !seen.insert(relative.clone()) {
                 return Err(anyhow!(
-                    "torrent contains an unsafe path component: {:?}",
-                    bad
+                    "torrent lists the same file twice: '{}'",
+                    relative.display()
                 ));
             }
         }
