@@ -303,16 +303,11 @@ fn encode_nodes(nodes: &[Node]) -> Vec<u8> {
 /// Whether a node or peer address handed out by a remote node is worth dialing.
 ///
 /// The address comes from an unauthenticated packet: loopback, unspecified,
-/// broadcast, multicast and link-local ones never name a swarm member, and
-/// would point our traffic at this machine or its segment.
+/// broadcast, multicast, link-local and the other non-public ranges never name
+/// a swarm member, and would point our traffic at this machine or its segment.
+/// A public routing table takes no local address, so `allow_local` is `false`.
 fn is_routable(addr: &SocketAddrV4) -> bool {
-    let ip = addr.ip();
-    addr.port() != 0
-        && !ip.is_loopback()
-        && !ip.is_unspecified()
-        && !ip.is_broadcast()
-        && !ip.is_multicast()
-        && !ip.is_link_local()
+    crate::peer::is_allowed_peer(*addr.ip(), addr.port(), false)
 }
 
 /// Decode compact node info, dropping addresses that are not routable.
@@ -964,6 +959,11 @@ impl Actor {
             }
 
             if let Ok((len, SocketAddr::V4(from))) = self.socket.recv_from(self.buf.as_mut()) {
+                // A sender on a local network would put a LAN address in the
+                // routing table; drop its packet before anything else looks at it
+                if !is_routable(&from) {
+                    continue;
+                }
                 if let Some(msg) = decode_msg(&self.buf[..len]) {
                     // Replies answer our own requests and are matched to them;
                     // only unsolicited queries are rate-limited

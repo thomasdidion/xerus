@@ -29,7 +29,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::peer::Peer;
+use crate::peer::{Peer, is_allowed_peer};
 
 /// Size of the blocks a piece is requested in.
 pub const BLOCK_SIZE_MAX: u32 = 16384;
@@ -260,7 +260,7 @@ impl DownloadState {
         queued.extend(
             peers
                 .into_iter()
-                .filter(|peer| peer.port != 0 && !peer.ip.is_unspecified())
+                .filter(|peer| is_allowed_peer(peer.ip, peer.port, true))
                 .take(room.min(MAX_PEX_PEERS_PER_MESSAGE)),
         );
     }

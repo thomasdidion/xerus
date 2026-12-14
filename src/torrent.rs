@@ -295,6 +295,9 @@ pub struct Torrent {
     /// Path the download is written to: the output file of a single-file
     /// torrent, or the directory of a multi-file one
     destination: PathBuf,
+    /// Whether peers and trackers on a local network may be dialed; the DHT
+    /// routing table never accepts a local address
+    allow_local_network: bool,
     /// DHT handle, kept for the download to look for more peers when the ones
     /// it holds go quiet
     dht: Option<Arc<Dht>>,
@@ -1058,6 +1061,7 @@ impl Torrent {
             peer_id,
             PORT,
             self.length,
+            self.allow_local_network,
         ) {
             Ok(peers) => (peers, None),
             Err(e) => {
@@ -1332,8 +1336,13 @@ impl Torrent {
         let mut piece_stalls: u32 = 0;
         while nb_pieces_downloaded < wanted_count {
             // Peers a peer advertised through PEX join the swarm here,
-            // deduplicated against the peers already carrying a worker
-            let pex_peers = state.take_pex_peers();
+            // filtered through the local-network guard and deduplicated
+            // against the peers already carrying a worker
+            let pex_peers: Vec<Peer> = state
+                .take_pex_peers()
+                .into_iter()
+                .filter(|peer| is_allowed_peer(peer.ip, peer.port, self.allow_local_network))
+                .collect();
             if !pex_peers.is_empty() {
                 let added = self.refill_workers(
                     pex_peers,
@@ -1645,6 +1654,18 @@ impl Torrent {
         self.destination = destination;
     }
 
+    /// Allow or refuse addresses on a local network.
+    ///
+    /// Off by default: a torrent's tracker and peer lists are attacker-chosen,
+    /// and a public swarm has no business naming 127.0.0.1 or a LAN host.
+    ///
+    /// # Arguments
+    ///
+    /// * `allow` - Whether local network addresses may be dialed.
+    pub fn set_allow_local_network(&mut self, allow: bool) {
+        self.allow_local_network = allow;
+    }
+
     /// Paths the selected files are finalized at.
     pub fn target_paths(&self) -> Result<Vec<PathBuf>> {
         if !self.multi_file {
@@ -1793,6 +1814,7 @@ impl Torrent {
             self.web_seeds.len().min(webseed::MAX_WEBSEEDS)
         );
 
+        let allow_local = self.allow_local_network;
         self.web_seeds
             .iter()
             .take(webseed::MAX_WEBSEEDS)
@@ -1804,7 +1826,9 @@ impl Torrent {
                 let state = Arc::clone(state);
                 thread::Builder::new()
                     .name("web-seed".to_string())
-                    .spawn(move || webseed::run(base, context, work_chan, result_chan, state))
+                    .spawn(move || {
+                        webseed::run(base, context, work_chan, result_chan, state, allow_local)
+                    })
                     .inspect_err(|e| warn!("Could not start a web seed: {}", e))
                     .ok()
             })

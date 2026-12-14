@@ -30,6 +30,8 @@
 //! - **Worker threads**: Each handles communication with one peer
 //! - **Channels**: Coordinate piece work distribution and result collection
 
+#![forbid(unsafe_code)]
+
 mod bencode;
 mod client;
 mod dht;
@@ -72,6 +74,10 @@ struct Args {
     /// List the files of the torrent and exit
     #[arg(long)]
     list_files: bool,
+
+    /// Allow trackers and peers on a local network
+    #[arg(long)]
+    allow_local_network: bool,
 }
 
 /// Sanitize a filename to prevent path traversal and basic issues.
@@ -87,6 +93,8 @@ fn run(args: &Args) -> Result<()> {
     let input = args.torrent.trim().to_lowercase();
 
     let mut torrent = Torrent::new();
+    // Before any announce: a magnet link looks for peers as it is opened
+    torrent.set_allow_local_network(args.allow_local_network);
 
     if input.starts_with("magnet:") {
         torrent.open_magnet(&args.torrent)?;

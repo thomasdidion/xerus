@@ -33,7 +33,7 @@ use url::Url;
 
 use std::collections::HashSet;
 use std::io::Read;
-use std::net::UdpSocket;
+use std::net::{IpAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 
 // Default "left" value when total length is unknown (1 GiB)
 const DEFAULT_LEFT: u64 = 1024 * 1024 * 1024;
@@ -97,6 +97,7 @@ fn percent_encode_binary(data: &[u8]) -> String {
 /// * `peer_id` - 20-byte unique identifier for this client instance.
 /// * `port` - Port number for incoming peer connections.
 /// * `length` - Total size of all files in bytes.
+/// * `allow_local` - Whether trackers and peers on a local network are allowed.
 ///
 pub fn request_peers(
     tiers: &[Vec<String>],
@@ -104,9 +105,13 @@ pub fn request_peers(
     peer_id: &[u8],
     port: u16,
     length: u64,
+    allow_local: bool,
 ) -> Result<Vec<Peer>> {
     let mut all_peers = Vec::new();
     let mut seen = HashSet::new();
+    // Peers dropped for being on a local network, across every tracker
+    let mut filtered_local: usize = 0;
+
     // The announce list comes from the torrent, so stop after
     // MAX_TRACKER_QUERIES trackers however many it lists
     let mut queried = 0;
@@ -122,8 +127,9 @@ pub fn request_peers(
             }
             queried += 1;
 
-            match query_single_tracker(url, info_hash, peer_id, port, length) {
-                Ok(peers) => {
+            match query_single_tracker(url, info_hash, peer_id, port, length, allow_local) {
+                Ok((peers, dropped)) => {
+                    filtered_local = filtered_local.saturating_add(dropped);
                     let new_count = peers
                         .into_iter()
                         .filter(|peer| seen.insert((peer.ip, peer.port)))
@@ -153,6 +159,12 @@ pub fn request_peers(
     }
 
     if all_peers.is_empty() {
+        if filtered_local > 0 {
+            return Err(anyhow!(
+                "all {} discovered peer(s) are on a local network; rerun with --allow-local-network",
+                filtered_local
+            ));
+        }
         return Err(anyhow!("no peers from any tracker"));
     }
 
@@ -173,6 +185,12 @@ pub fn request_peers(
 /// * `peer_id` - 20-byte unique identifier for this client instance.
 /// * `port` - Port number for incoming peer connections.
 /// * `length` - Total size of all files in bytes.
+/// * `allow_local` - Whether local network addresses are allowed.
+///
+/// # Returns
+///
+/// The peers worth dialing, and how many entries were dropped for being on a
+/// local network.
 ///
 fn query_single_tracker(
     announce: &str,
@@ -180,13 +198,20 @@ fn query_single_tracker(
     peer_id: &[u8],
     port: u16,
     length: u64,
-) -> Result<Vec<Peer>> {
+    allow_local: bool,
+) -> Result<(Vec<Peer>, usize)> {
     if announce.starts_with("udp://") {
-        query_udp_tracker(announce, info_hash, peer_id, port, length)
+        query_udp_tracker(announce, info_hash, peer_id, port, length, allow_local)
     } else if announce.starts_with("http://") || announce.starts_with("https://") {
         let url = build_tracker_url(info_hash, announce, peer_id, port, length)?;
+        // Validate every resolved address before dialing: without allow_local,
+        // local hosts are refused; unusable addresses are always refused
+        peer::validate_http_host(&url, allow_local)?;
+        // Redirects are not followed: a public tracker must not be able to
+        // point the request at 127.0.0.1 or a LAN host
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(HTTP_TRACKER_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let response = client.get(&url).send()?;
         // Read one byte past the cap: the body length is the tracker's to
@@ -199,7 +224,7 @@ fn query_single_tracker(
             return Err(anyhow!("HTTP tracker response too large"));
         }
         let resp = de::from_bytes::<BencodeTracker>(&bytes)?;
-        peer::parse_peers(resp.peers.to_vec())
+        peer::parse_peers(resp.peers.to_vec(), allow_local)
     } else {
         // Skip unsupported protocols
         Err(anyhow!("unsupported tracker protocol"))
@@ -217,6 +242,12 @@ fn query_single_tracker(
 /// * `peer_id` - 20-byte unique identifier for this client instance.
 /// * `port` - Port number for incoming peer connections.
 /// * `length` - Total size of all files in bytes.
+/// * `allow_local` - Whether local network addresses are allowed.
+///
+/// # Returns
+///
+/// The peers worth dialing, and how many entries were dropped for being on a
+/// local network.
 ///
 fn query_udp_tracker(
     announce: &str,
@@ -224,7 +255,8 @@ fn query_udp_tracker(
     peer_id: &[u8],
     port: u16,
     length: u64,
-) -> Result<Vec<Peer>> {
+    allow_local: bool,
+) -> Result<(Vec<Peer>, usize)> {
     let url = Url::parse(announce).map_err(|_| anyhow!("could not parse UDP tracker url"))?;
     let host = url
         .host_str()
@@ -232,8 +264,11 @@ fn query_udp_tracker(
     // UDP trackers typically use port 6969, but use port from URL if specified
     let port_num = url.port().unwrap_or(UDP_TRACKER_DEFAULT_PORT);
 
+    // Connect to a resolved address that passed the check, never to the name:
+    // a second resolution could answer differently
+    let resolved_addr = resolve_tracker_addr(host, port_num, allow_local)?;
     let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect((host, port_num))?;
+    socket.connect(resolved_addr)?;
     socket.set_read_timeout(Some(std::time::Duration::from_secs(
         UDP_TRACKER_TIMEOUT_SECS,
     )))?;
@@ -327,7 +362,48 @@ fn query_udp_tracker(
     // Read peers (6 bytes each: 4 bytes IP + 2 bytes port)
     let mut peers_buf = Vec::new();
     reader.read_to_end(&mut peers_buf)?;
-    peer::parse_peers(peers_buf)
+    peer::parse_peers(peers_buf, allow_local)
+}
+
+/// Resolve a tracker host to an IPv4 address to connect to.
+///
+/// Without `allow_local`, every address the name resolves to must be publicly
+/// routable: a tracker whose host has an A record pointing at a LAN address is
+/// refused rather than dialed. Addresses that name no host at all are refused
+/// whatever `allow_local` says.
+///
+/// # Arguments
+///
+/// * `host` - Tracker host name or address.
+/// * `port` - Tracker port.
+/// * `allow_local` - Whether local network addresses are allowed.
+fn resolve_tracker_addr(host: &str, port: u16, allow_local: bool) -> Result<SocketAddrV4> {
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| anyhow!("could not resolve tracker host '{}': {}", host, e))?;
+
+    let mut found = false;
+    for addr in addrs {
+        found = true;
+        // Unspecified, multicast and broadcast addresses name no host, so they
+        // are refused even when local networks are allowed
+        if !peer::is_allowed_ip(addr.ip(), allow_local) {
+            return Err(anyhow!(
+                "tracker '{}' resolves to a disallowed address ({})",
+                host,
+                addr.ip()
+            ));
+        }
+        if let IpAddr::V4(v4) = addr.ip() {
+            return Ok(SocketAddrV4::new(v4, port));
+        }
+    }
+
+    if found {
+        Err(anyhow!("tracker '{}' has no IPv4 address", host))
+    } else {
+        Err(anyhow!("tracker '{}' resolved to no address", host))
+    }
 }
 
 /// Build tracker announce URL with required query parameters.

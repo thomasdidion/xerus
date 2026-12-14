@@ -19,6 +19,7 @@
 //! by segment: a web seed is an HTTP server, so its URLs are built with `Url`
 //! and never with the filesystem rules of `safe_component`.
 
+use crate::peer;
 use crate::piece::{DownloadState, PieceResult, PieceWork};
 
 use anyhow::{Result, anyhow};
@@ -78,18 +79,27 @@ pub struct WebSeedContext {
 /// * `work_chan` - Channel the web seed takes its work from.
 /// * `result_chan` - Channel the web seed reports finished pieces on.
 /// * `state` - Download state shared with the download loop.
+/// * `allow_local` - Whether web seeds on a local network are allowed.
 pub fn run(
     base: String,
     context: Arc<WebSeedContext>,
     work_chan: (Sender<PieceWork>, Receiver<PieceWork>),
     result_chan: (Sender<PieceResult>, Receiver<PieceResult>),
     state: Arc<DownloadState>,
+    allow_local: bool,
 ) {
-    let client = match Client::builder()
+    if let Err(e) = peer::validate_http_host(&base, allow_local) {
+        warn!("Skipping web seed {}: {}", base, e);
+        return;
+    }
+
+    let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-    {
+        .timeout(REQUEST_TIMEOUT);
+    if !allow_local {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    let client = match builder.build() {
         Ok(client) => client,
         Err(e) => {
             warn!("Could not build the web seed client: {}", e);

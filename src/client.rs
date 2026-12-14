@@ -545,7 +545,7 @@ impl Client {
         let Ok(message) = de::from_bytes::<PexMessage>(&payload[1..]) else {
             return Vec::new();
         };
-        let Ok(peers) = parse_peers(message.added.into_vec()) else {
+        let Ok((peers, _)) = parse_peers(message.added.into_vec(), true) else {
             return Vec::new();
         };
 
