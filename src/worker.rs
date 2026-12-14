@@ -91,6 +91,9 @@ pub struct Worker {
     /// Endgame flag, received-bytes counter and completed pieces, shared with
     /// the download loop
     state: Arc<DownloadState>,
+    /// Whether the torrent is private: peer exchange is then off, so the
+    /// swarm stays the one the trackers hand out
+    private: bool,
 }
 
 impl Worker {
@@ -107,6 +110,7 @@ impl Worker {
     /// * `work_chan` - Tuple of (sender, receiver) for piece work coordination
     /// * `result_chan` - Tuple of (sender, receiver) for completed piece results
     /// * `state` - Download state shared with the download loop and the other workers
+    /// * `private` - Whether the torrent is private, which rules out PEX
     pub fn new(
         peer: Peer,
         peer_id: Vec<u8>,
@@ -114,6 +118,7 @@ impl Worker {
         work_chan: (Sender<PieceWork>, Receiver<PieceWork>),
         result_chan: (Sender<PieceResult>, Receiver<PieceResult>),
         state: Arc<DownloadState>,
+        private: bool,
     ) -> Worker {
         Worker {
             peer,
@@ -122,6 +127,7 @@ impl Worker {
             work_chan,
             result_chan,
             state,
+            private,
         }
     }
 
@@ -194,9 +200,29 @@ impl Worker {
             }
         }
 
+        // Ask for PEX peers before the bitfield, so the ones that come along
+        // with it are already in hand. A private torrent keeps its swarm to
+        // what the trackers handed out
+        if !self.private && client.supports_extensions() {
+            if let Err(e) = client.send_extension_handshake(true) {
+                debug!("Extension handshake failed with peer {:?}: {}", pid, e);
+                return false;
+            }
+        }
+
         if let Err(e) = client.read_bitfield() {
             debug!("Reading bitfield failed from peer {:?}: {}", pid, e);
             return false;
+        }
+
+        // PEX messages that arrived before the bitfield, unless the torrent is
+        // private and unsolicited PEX is to be ignored
+        if !self.private {
+            let pex_peers = client.take_pex_peers();
+            if !pex_peers.is_empty() {
+                debug!("{} peer(s) from PEX on peer {:?}", pex_peers.len(), pid);
+                self.state.push_pex_peers(pex_peers);
+            }
         }
 
         // Connections start choked per BEP 3; stay choked because this client
@@ -458,6 +484,21 @@ impl Worker {
                 MESSAGE_KEEPALIVE => {
                     // Handle keep-alive message
                     info!("Received keep-alive from peer");
+                }
+                MESSAGE_EXTENDED => {
+                    // PEX (BEP 11): more peers for the swarm. Receive-only here,
+                    // and off entirely on a private torrent
+                    if !self.private && message.payload.first() == Some(&UT_PEX_ID) {
+                        let peers = Client::parse_pex_peers(&message.payload);
+                        if !peers.is_empty() {
+                            debug!(
+                                "{} peer(s) from PEX on peer {:?}",
+                                peers.len(),
+                                self.peer.id
+                            );
+                            self.state.push_pex_peers(peers);
+                        }
+                    }
                 }
                 _ => info!("received unknown message from peer"),
             }

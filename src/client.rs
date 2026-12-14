@@ -62,6 +62,7 @@ use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use log::{debug, info};
 use serde::{Deserialize, Serialize};
 use serde_bencode::{de, ser};
+use serde_bytes::ByteBuf;
 use std::collections::{HashMap, HashSet};
 
 use std::io::{Cursor, Read, Write};
@@ -85,6 +86,14 @@ const MAX_BITFIELD_BYTES: usize = 1_048_576 / 8;
 const METADATA_MSG_REQUEST: u8 = 0;
 const METADATA_MSG_DATA: u8 = 1;
 const METADATA_MSG_REJECT: u8 = 2;
+// Extension message ID advertised for ut_metadata (BEP 9), so peers address
+// their answers to it
+const UT_METADATA_ID: u8 = 1;
+// Extension message ID advertised for ut_pex (BEP 11), and therefore the one
+// incoming PEX messages are addressed to
+pub const UT_PEX_ID: u8 = 2;
+// Most peers taken from one PEX message
+const MAX_PEX_PEERS: usize = 50;
 // Cap on allowed-fast pieces stored per peer (BEP 6)
 const MAX_ALLOWED_FAST: usize = 64;
 
@@ -112,6 +121,17 @@ struct MetadataMessage {
     /// Total metadata size in bytes (present in data responses)
     #[serde(default)]
     total_size: Option<u32>,
+}
+
+/// PEX message structure (BEP 11).
+///
+/// Only the compact `added` list is read: `dropped`, `added.f` and the IPv6
+/// lists are ignored.
+#[derive(Debug, Deserialize, Default)]
+struct PexMessage {
+    /// Compact `ip:port` list of peers the sender knows about
+    #[serde(default)]
+    added: ByteBuf,
 }
 
 /// Represents a connection to a remote BitTorrent peer.
@@ -144,6 +164,9 @@ pub struct Client {
     peer_ut_metadata_id: u8,
     /// Size of torrent metadata in bytes (from peer's extension handshake)
     peer_metadata_size: u32,
+    /// Peers the peer advertised in PEX messages, waiting for the worker to
+    /// hand them to the download state
+    pex_peers: Vec<Peer>,
 }
 
 impl Client {
@@ -198,6 +221,7 @@ impl Client {
             allowed_fast: HashSet::new(),
             peer_ut_metadata_id: 0,
             peer_metadata_size: 0,
+            pex_peers: Vec::new(),
         };
 
         Ok(client)
@@ -390,14 +414,24 @@ impl Client {
     ///
     /// The extension handshake is sent as an extended message (ID 20) with
     /// extension message ID 0, containing a bencoded dictionary of supported extensions.
-    pub fn send_extension_handshake(&mut self) -> Result<()> {
+    ///
+    /// # Arguments
+    ///
+    /// * `advertise_pex` - Whether to also advertise ut_pex. It is left out
+    ///   when metadata is being fetched, so PEX messages do not eat into the
+    ///   message budget of `read_metadata_piece`.
+    pub fn send_extension_handshake(&mut self, advertise_pex: bool) -> Result<()> {
         if !self.supports_extensions {
             return Ok(());
         }
 
-        // Build extension handshake: {m: {ut_metadata: 1}}
+        // Build extension handshake: {m: {ut_metadata: 1}} and, when asked for,
+        // {m: {ut_metadata: 1, ut_pex: 2}}
         let mut extensions = HashMap::new();
-        extensions.insert("ut_metadata".to_string(), 1u8);
+        extensions.insert("ut_metadata".to_string(), UT_METADATA_ID);
+        if advertise_pex {
+            extensions.insert("ut_pex".to_string(), UT_PEX_ID);
+        }
         let handshake = ExtensionHandshake {
             extensions,
             metadata_size: None,
@@ -485,6 +519,37 @@ impl Client {
             "no extension handshake received after {} messages",
             MAX_MESSAGES
         ))
+    }
+
+    /// Take the peers this peer advertised through PEX (BEP 11).
+    ///
+    /// The addresses are not dialed here: the download loop merges them with
+    /// the swarm it already knows.
+    pub fn take_pex_peers(&mut self) -> Vec<Peer> {
+        std::mem::take(&mut self.pex_peers)
+    }
+
+    /// Parse the peers out of a `ut_pex` message (BEP 11).
+    ///
+    /// The payload is `<extension id><bencoded dict>`, and the dict is the
+    /// peer's to get wrong: anything unreadable yields no peers rather than an
+    /// error, because PEX is a hint and no part of the download.
+    ///
+    /// # Arguments
+    ///
+    /// * `payload` - The extended message payload.
+    pub fn parse_pex_peers(payload: &[u8]) -> Vec<Peer> {
+        if payload.first() != Some(&UT_PEX_ID) {
+            return Vec::new();
+        }
+        let Ok(message) = de::from_bytes::<PexMessage>(&payload[1..]) else {
+            return Vec::new();
+        };
+        let Ok(peers) = parse_peers(message.added.into_vec()) else {
+            return Vec::new();
+        };
+
+        peers.into_iter().take(MAX_PEX_PEERS).collect()
     }
 
     /// Parse the extension handshake payload (BEP 10).
@@ -590,8 +655,9 @@ impl Client {
                 }
                 MESSAGE_KEEPALIVE => continue,
                 MESSAGE_EXTENDED if !message.payload.is_empty() => {
-                    // Check if this is a ut_metadata response (peer uses OUR advertised ID, which is 1)
-                    if message.payload[0] != 1 {
+                    // Check if this is a ut_metadata response (peer uses OUR
+                    // advertised ID, UT_METADATA_ID)
+                    if message.payload[0] != UT_METADATA_ID {
                         // Extension handshake or other extension message, skip
                         continue;
                     }
@@ -1088,7 +1154,16 @@ impl Client {
                     continue;
                 }
                 MESSAGE_EXTENDED => {
-                    // Skip extension messages (handshake, etc.) - we don't need them for regular downloads
+                    // No bitfield in an extended message, but the PEX peers it
+                    // may carry are worth collecting while we wait for one
+                    let room = MAX_PEX_PEERS.saturating_sub(self.pex_peers.len());
+                    if room > 0 {
+                        self.pex_peers.extend(
+                            Self::parse_pex_peers(&message.payload)
+                                .into_iter()
+                                .take(room),
+                        );
+                    }
                     continue;
                 }
                 MESSAGE_CHOKE => {

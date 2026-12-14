@@ -26,10 +26,18 @@
 //! DownloadState holds what the download loop and every worker share: the
 //! endgame flag, the received-bytes counter and which pieces are done.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::peer::Peer;
 
 /// Size of the blocks a piece is requested in.
 pub const BLOCK_SIZE_MAX: u32 = 16384;
+/// Most peers one PEX message may add to the queue.
+const MAX_PEX_PEERS_PER_MESSAGE: usize = 50;
+/// Most peers waiting in the queue: a peer sending PEX in a loop must not be
+/// able to grow it without bound.
+const MAX_PEX_BUFFERED_PEERS: usize = 500;
 
 /// Tracks the download progress and state of a single piece.
 ///
@@ -192,6 +200,9 @@ pub struct DownloadState {
     pub finished: AtomicBool,
     /// Pieces verified and stored, indexed by piece number
     completed: Box<[AtomicBool]>,
+    /// Peers learned from PEX (BEP 11) and not picked up by the download loop
+    /// yet. PEX is receive-only here: nothing is ever sent back to peers.
+    pex_peers: Mutex<Vec<Peer>>,
 }
 
 impl DownloadState {
@@ -202,6 +213,7 @@ impl DownloadState {
             received_bytes: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             completed: (0..nb_pieces).map(|_| AtomicBool::new(false)).collect(),
+            pex_peers: Mutex::new(Vec::new()),
         }
     }
 
@@ -231,6 +243,32 @@ impl DownloadState {
         if let Some(done) = self.completed.get(index as usize) {
             done.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// Queue the peers a peer sent in a PEX message for the download loop.
+    ///
+    /// The addresses are the sending peer's to choose: one with a zero port,
+    /// or one that is not a unicast address, is dropped, and the queue is
+    /// capped so a peer flooding PEX cannot exhaust memory.
+    ///
+    /// # Arguments
+    ///
+    /// * `peers` - Peers a peer advertised for this swarm.
+    pub fn push_pex_peers(&self, peers: Vec<Peer>) {
+        let mut queued = self.pex_peers.lock().expect("pex_peers mutex poisoned");
+        let room = MAX_PEX_BUFFERED_PEERS.saturating_sub(queued.len());
+        queued.extend(
+            peers
+                .into_iter()
+                .filter(|peer| peer.port != 0 && !peer.ip.is_unspecified())
+                .take(room.min(MAX_PEX_PEERS_PER_MESSAGE)),
+        );
+    }
+
+    /// Take the peers queued by PEX messages, leaving the queue empty.
+    pub fn take_pex_peers(&self) -> Vec<Peer> {
+        let mut queued = self.pex_peers.lock().expect("pex_peers mutex poisoned");
+        std::mem::take(&mut *queued)
     }
 }
 

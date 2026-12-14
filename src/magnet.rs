@@ -236,7 +236,9 @@ pub fn fetch_metadata_from_peers(
                 Ok(_) => {}
             }
 
-            if done.load(Ordering::Relaxed) || client.send_extension_handshake().is_err() {
+            // Metadata only: no PEX advertised, so PEX traffic does not use up
+            // the message budget `read_metadata_piece` allows for answers
+            if done.load(Ordering::Relaxed) || client.send_extension_handshake(false).is_err() {
                 return;
             }
 

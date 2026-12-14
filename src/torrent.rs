@@ -295,7 +295,8 @@ pub struct Torrent {
     /// DHT handle, kept for the download to look for more peers when the ones
     /// it holds go quiet
     dht: Option<Arc<Dht>>,
-    /// BEP 27 private flag: a private torrent is never announced to the DHT
+    /// BEP 27 private flag: a private torrent is never announced to the DHT or
+    /// shared via PEX
     private: bool,
 }
 
@@ -1249,6 +1250,23 @@ impl Torrent {
         // Windows in a row without a completed piece, the other way a download stalls
         let mut piece_stalls: u32 = 0;
         while nb_pieces_downloaded < wanted_count {
+            // Peers a peer advertised through PEX join the swarm here,
+            // deduplicated against the peers already carrying a worker
+            let pex_peers = state.take_pex_peers();
+            if !pex_peers.is_empty() {
+                let added = self.refill_workers(
+                    pex_peers,
+                    &mut known_peers,
+                    &mut workers,
+                    &work_chan,
+                    &result_chan,
+                    &state,
+                );
+                if added > 0 {
+                    info!("{} new peer(s) from PEX", added);
+                }
+            }
+
             // Keep the swarm topped up. The lookup takes seconds, and piece
             // results would pile up in memory if this loop waited for it
             if let Some(lookup) = &peer_lookup {
@@ -1638,6 +1656,7 @@ impl Torrent {
                 work_chan.clone(),
                 result_chan.clone(),
                 Arc::clone(state),
+                self.private,
             );
 
             workers.push(thread::spawn(move || {
