@@ -27,6 +27,7 @@
 //! - **Worker threads**: Each handles communication with one peer
 //! - **Channels**: Coordinate piece work distribution and result collection
 
+mod bencode;
 mod client;
 mod dht;
 mod handshake;

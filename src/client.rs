@@ -51,6 +51,7 @@
 //! - Piece integrity verification via SHA-1 hashing
 //! - Graceful degradation when peers become unavailable
 
+use crate::bencode;
 use crate::handshake::*;
 use crate::message::*;
 use crate::peer::*;
@@ -557,10 +558,9 @@ impl Client {
                     }
 
                     // Find the end of bencoded dict
-                    let dict_end =
-                        Self::bencode_value_len(&message.payload[1..]).ok_or_else(|| {
-                            anyhow!("invalid metadata response: could not find dict end")
-                        })? + 1; // +1 for the offset from payload[1..]
+                    let dict_end = bencode::value_len(&message.payload[1..]).ok_or_else(|| {
+                        anyhow!("invalid metadata response: could not find dict end")
+                    })? + 1; // +1 for the offset from payload[1..]
 
                     // Parse the bencoded header
                     let meta: MetadataMessage = de::from_bytes(&message.payload[1..dict_end])?;
@@ -595,53 +595,6 @@ impl Client {
             "no metadata response after {} messages",
             MAX_MESSAGES
         ))
-    }
-
-    /// Find the byte length of a bencoded value.
-    ///
-    /// Walks through the bencoded data iteratively using a depth counter
-    /// to track nested containers (dicts/lists). Returns the position
-    /// just past the end of the outermost value.
-    ///
-    /// # Arguments
-    ///
-    /// * `data` - The bencoded data starting at a value boundary.
-    ///
-    fn bencode_value_len(data: &[u8]) -> Option<usize> {
-        let mut pos = 0;
-        let mut depth = 0;
-
-        loop {
-            match *data.get(pos)? {
-                // Dict or list opener: increase nesting depth
-                b'd' | b'l' => {
-                    depth += 1;
-                    pos += 1;
-                }
-                // Container closer: decrease depth, done if back to zero
-                b'e' => {
-                    depth -= 1;
-                    pos += 1;
-                    if depth == 0 {
-                        return Some(pos);
-                    }
-                }
-                // Integer: skip from 'i' to closing 'e'
-                b'i' => {
-                    pos += 2 + data[pos + 1..].iter().position(|&b| b == b'e')?;
-                }
-                // Byte string: parse length prefix, skip ':' + content
-                b'0'..=b'9' => {
-                    let colon = data[pos..].iter().position(|&b| b == b':')?;
-                    let len: usize = std::str::from_utf8(&data[pos..pos + colon])
-                        .ok()?
-                        .parse()
-                        .ok()?;
-                    pos += colon + 1 + len;
-                }
-                _ => return None,
-            }
-        }
     }
 
     /// Downloads complete metadata from peer (BEP 9).

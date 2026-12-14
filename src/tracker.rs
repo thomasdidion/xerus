@@ -83,10 +83,12 @@ fn percent_encode_binary(data: &[u8]) -> String {
     encoded
 }
 
-/// Request peers from all trackers.
+/// Request peers from the trackers.
 ///
-/// Queries all tracker tiers, combines and deduplicates peers by IP:port,
-/// and assigns sequential IDs.
+/// Walks the announce list tier by tier (BEP 12): trackers inside a tier are
+/// tried in order, and a tier that hands back peers ends the walk, since the
+/// tiers below it are only fallbacks. Peers are deduplicated by IP:port and
+/// given sequential IDs.
 ///
 /// # Arguments
 ///
@@ -105,37 +107,47 @@ pub fn request_peers(
 ) -> Result<Vec<Peer>> {
     let mut all_peers = Vec::new();
     let mut seen = HashSet::new();
-
     // The announce list comes from the torrent, so stop after
     // MAX_TRACKER_QUERIES trackers however many it lists
-    for (queried, url) in tiers.iter().flatten().enumerate() {
-        if queried == MAX_TRACKER_QUERIES {
-            warn!(
-                "Queried {} trackers, ignoring the rest of the announce list",
-                MAX_TRACKER_QUERIES
-            );
-            break;
-        }
-        match query_single_tracker(url, info_hash, peer_id, port, length) {
-            Ok(peers) => {
-                let new_count = peers
-                    .into_iter()
-                    .filter(|peer| seen.insert((peer.ip, peer.port)))
-                    .take(MAX_PEERS - all_peers.len())
-                    .map(|peer| all_peers.push(peer))
-                    .count();
-                debug!(
-                    "Tracker {}: {} new peers (total: {})",
-                    url,
-                    new_count,
-                    all_peers.len()
+    let mut queried = 0;
+
+    for tier in tiers {
+        for url in tier {
+            if queried == MAX_TRACKER_QUERIES {
+                warn!(
+                    "Queried {} trackers, ignoring the rest of the announce list",
+                    MAX_TRACKER_QUERIES
                 );
+                break;
             }
-            Err(e) => debug!("Tracker {}: {}", url, e),
+            queried += 1;
+
+            match query_single_tracker(url, info_hash, peer_id, port, length) {
+                Ok(peers) => {
+                    let new_count = peers
+                        .into_iter()
+                        .filter(|peer| seen.insert((peer.ip, peer.port)))
+                        .take(MAX_PEERS - all_peers.len())
+                        .map(|peer| all_peers.push(peer))
+                        .count();
+                    debug!(
+                        "Tracker {}: {} new peers (total: {})",
+                        url,
+                        new_count,
+                        all_peers.len()
+                    );
+                }
+                Err(e) => debug!("Tracker {}: {}", url, e),
+            }
+
+            // Stop querying trackers if we have enough peers
+            if all_peers.len() >= MAX_PEERS {
+                break;
+            }
         }
 
-        // Stop querying trackers if we have enough peers
-        if all_peers.len() >= MAX_PEERS {
+        // The lower tiers are fallbacks for a tier that came up empty
+        if !all_peers.is_empty() || queried >= MAX_TRACKER_QUERIES {
             break;
         }
     }
@@ -344,12 +356,15 @@ fn build_tracker_url(
     };
 
     // Build query string manually to handle binary data properly
+    // A magnet announces before its length is known: report a normal left
+    // value rather than 0, which would claim to be a seeder
+    let left = if length == 0 { DEFAULT_LEFT } else { length };
     let query = format!(
         "info_hash={}&peer_id={}&port={}&uploaded=0&downloaded=0&left={}&compact=1&event=started",
         percent_encode_binary(info_hash),
         percent_encode_binary(peer_id),
         port,
-        length
+        left
     );
 
     let mut url = base_url.to_string();

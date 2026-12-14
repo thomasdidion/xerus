@@ -48,13 +48,15 @@ pub struct MagnetInfo {
 /// Parse a magnet URI.
 ///
 /// Extracts the info_hash, display name and tracker URLs from the magnet link.
+/// The hash is accepted as 40 hex characters or as the 32-character base32
+/// form (BEP 9), which some links use.
 ///
 /// # Arguments
 ///
 /// * `uri` - Magnet URI string.
 ///
 pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
-    let url = Url::parse(uri).map_err(|_| anyhow!("invalid magnet link"))?;
+    let url = Url::parse(uri).map_err(|e| anyhow!("invalid magnet link: {}", e))?;
 
     if url.scheme() != "magnet" {
         return Err(anyhow!("not a magnet link"));
@@ -67,9 +69,32 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
     // Parse magnet parameters
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
+            // BitTorrent v2 hashes a different structure, which this client
+            // cannot fetch metadata for
+            "xt" if value.starts_with("urn:btmh:") => {
+                return Err(anyhow!(
+                    "BitTorrent v2 magnets (urn:btmh:) are not supported"
+                ));
+            }
             "xt" if value.starts_with("urn:btih:") => {
                 let hash = &value[9..]; // Skip "urn:btih:"
-                info_hash = hex::decode(hash).map_err(|_| anyhow!("invalid info_hash"))?;
+                let decoded = match hash.len() {
+                    40 => hex::decode(hash).map_err(|e| anyhow!("invalid info_hash: {}", e))?,
+                    32 => decode_base32_info_hash(hash)?,
+                    _ => {
+                        return Err(anyhow!(
+                            "magnet info_hash must be 40 hex or 32 base32 characters"
+                        ));
+                    }
+                };
+                if decoded.len() != 20 {
+                    return Err(anyhow!("magnet info_hash must decode to 20 bytes"));
+                }
+                // Two hashes naming different torrents leave no torrent to pick
+                if !info_hash.is_empty() && info_hash != decoded {
+                    return Err(anyhow!("magnet link has conflicting info_hash values"));
+                }
+                info_hash = decoded;
             }
             "dn" => name = value.into_owned(),
             "tr" => tiers.push(vec![value.into_owned()]),
@@ -86,6 +111,40 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetInfo> {
         name,
         tiers,
     })
+}
+
+/// Decode a 32-character base32 info hash into its 20 bytes.
+///
+/// Magnet links carry the hash in the RFC 4648 alphabet, in either case and
+/// without the `=` padding, so the alphabet is folded here.
+///
+/// # Arguments
+///
+/// * `hash` - 32 base32 characters, `A`-`Z`, `a`-`z` or `2`-`7`.
+fn decode_base32_info_hash(hash: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(20);
+    let mut buffer: u32 = 0;
+    let mut bits = 0;
+
+    for c in hash.chars() {
+        let value = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            'a'..='z' => c as u32 - 'a' as u32,
+            '2'..='7' => c as u32 - '2' as u32 + 26,
+            _ => return Err(anyhow!("invalid base32 character in info_hash")),
+        };
+
+        buffer = (buffer << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+            // Keep only the bits no byte has taken yet
+            buffer &= (1 << bits) - 1;
+        }
+    }
+
+    Ok(bytes)
 }
 
 /// Peers the next metadata attempt dials, marked as tried.

@@ -27,6 +27,7 @@
 //! - **Channels**: Crossbeam channels for work distribution and result collection
 //! - **Progress bar**: Indicatif progress bar for user feedback
 
+use crate::bencode;
 use crate::dht;
 use crate::dht::Dht;
 use crate::magnet;
@@ -42,8 +43,8 @@ use log::{info, warn};
 use rand::RngExt;
 use rand::distr::Alphanumeric;
 use rand::seq::SliceRandom;
-use serde::{Deserialize, Serialize};
-use serde_bencode::{de, ser};
+use serde::Deserialize;
+use serde_bencode::de;
 use serde_bytes::ByteBuf;
 use sha1::{Digest, Sha1};
 
@@ -148,6 +149,8 @@ pub struct Torrent {
     /// DHT handle, kept for the download to look for more peers when the ones
     /// it holds go quiet
     dht: Option<Arc<Dht>>,
+    /// BEP 27 private flag: a private torrent is never announced to the DHT
+    private: bool,
 }
 
 /// How a stalled download is picked up again, for its error message.
@@ -173,7 +176,7 @@ impl Drop for StopWorkers<'_> {
 }
 
 /// Single file entry in multi-file torrent.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct BencodeFile {
     // Size of this file in bytes
     length: u64,
@@ -182,7 +185,7 @@ struct BencodeFile {
 }
 
 /// BencodeInfo structure.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct BencodeInfo {
     // Concatenation of all pieces 20-byte SHA-1 hashes
     #[serde(rename = "pieces")]
@@ -199,10 +202,13 @@ struct BencodeInfo {
     // Suggested filename where to save the file
     #[serde(rename = "name")]
     name: String,
+    // BEP 27 private flag: any non-zero value forbids DHT and PEX
+    #[serde(default)]
+    private: Option<u64>,
 }
 
 /// BencodeTorrent structure.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct BencodeTorrent {
     #[serde(default)]
     // URL of the tracker
@@ -215,17 +221,6 @@ struct BencodeTorrent {
 }
 
 impl BencodeInfo {
-    /// Hash bencoded informations to uniquely identify a file.
-    fn hash(&self) -> Result<Vec<u8>> {
-        // Serialize bencoded informations
-        let buf: Vec<u8> = ser::to_bytes::<BencodeInfo>(self)?;
-
-        // Hash bencoded informations
-        let hash = Sha1::digest(&buf).to_vec();
-
-        Ok(hash)
-    }
-
     /// Calculates total length from either single-file length or multi-file sum.
     fn total_length(&self) -> Result<u64> {
         if let Some(length) = self.length {
@@ -337,21 +332,16 @@ impl Torrent {
     ///
     pub fn open_torrent(&mut self, filepath: PathBuf) -> Result<()> {
         // Open torrent
-        let mut file = match File::open(filepath) {
-            Ok(file) => file,
-            Err(_) => return Err(anyhow!("could not open torrent")),
-        };
+        let mut file = File::open(&filepath)
+            .map_err(|e| anyhow!("could not open torrent '{}': {}", filepath.display(), e))?;
 
         // Read torrent content in a buffer
         let mut buf = vec![];
-        if file.read_to_end(&mut buf).is_err() {
-            return Err(anyhow!("could not read torrent"));
-        }
+        file.read_to_end(&mut buf)
+            .map_err(|e| anyhow!("could not read torrent '{}': {}", filepath.display(), e))?;
         // Deserialize bencoded data from torrent
-        let bencode = match de::from_bytes::<BencodeTorrent>(&buf) {
-            Ok(bencode) => bencode,
-            Err(_) => return Err(anyhow!("could not decode torrent")),
-        };
+        let bencode = de::from_bytes::<BencodeTorrent>(&buf)
+            .map_err(|e| anyhow!("could not decode torrent: {}", e))?;
 
         let peer_id = Self::generate_peer_id();
 
@@ -364,8 +354,17 @@ impl Torrent {
         } else if !bencode.announce.is_empty() {
             self.tiers = vec![vec![bencode.announce]];
         }
-        // Fall back to DHT when no trackers are present
-        self.info_hash = bencode.info.hash()?;
+        // The info_hash is the hash of the info dictionary exactly as it was
+        // written: re-serializing a parsed copy could reorder or re-encode it
+        let raw_info = bencode::dict_field_raw(&buf, b"info")
+            .ok_or_else(|| anyhow!("torrent has no info dictionary"))?;
+        if raw_info.first() != Some(&b'd') {
+            return Err(anyhow!("torrent info is not a dictionary"));
+        }
+        self.info_hash = Sha1::digest(raw_info).to_vec();
+        // Without trackers the download falls back to the DHT, unless the
+        // torrent is private (BEP 27)
+        self.private = bencode.info.private.is_some_and(|value| value != 0);
         self.pieces_hashes = bencode.info.split_pieces_hashes()?;
         self.piece_length = bencode.info.piece_length;
         self.length = bencode.info.total_length()?;
@@ -433,21 +432,40 @@ impl Torrent {
 
         let metadata = metadata?;
 
-        // Parse and verify metadata
-        let info: BencodeInfo = de::from_bytes(&metadata)?;
-        if info.hash()? != self.info_hash {
-            return Err(anyhow!("metadata info_hash mismatch"));
+        // Check the hash first: nothing in the metadata is trusted until it is
+        // proven to be the torrent the magnet asked for
+        if Sha1::digest(&metadata).as_slice() != self.info_hash.as_slice() {
+            return Err(anyhow!(
+                "metadata info_hash mismatch: peer served metadata for another torrent"
+            ));
         }
 
+        // Parse and verify metadata
+        let info: BencodeInfo = de::from_bytes(&metadata)?;
+
         // Populate torrent fields
+        self.private = info.private.is_some_and(|value| value != 0);
         self.pieces_hashes = info.split_pieces_hashes()?;
         self.piece_length = info.piece_length;
         self.length = info.total_length()?;
         self.check_layout()?;
         self.files = info.file_list();
         self.check_paths()?;
-        if self.name.is_empty() {
+        // Prefer the SHA-1-verified name from metadata over the unverified `dn=` hint
+        if !info.name.is_empty() {
             self.name = info.name;
+        }
+
+        // BEP 27: the flag only shows up here, after the DHT was already asked
+        // for the swarm of an unknown torrent: drop it now
+        if self.private {
+            warn!("Magnet resolved to a private torrent; disabling DHT");
+            self.dht = None;
+            if self.tiers.is_empty() && self.peers.is_empty() {
+                return Err(anyhow!(
+                    "private torrent has no trackers and no peers to download from"
+                ));
+            }
         }
 
         Ok(())
@@ -462,12 +480,17 @@ impl Torrent {
     ///
     /// * `peer_id` - 20-byte identifier this client announces itself with.
     fn discover_peers(&mut self, peer_id: &[u8]) -> Result<()> {
-        // Start DHT bootstrap in background before the blocking tracker query
-        let (dht, dht_error) = match Dht::new() {
-            Ok(dht) => (Some(Arc::new(dht)), None),
-            Err(e) => {
-                warn!("DHT unavailable: {}", e);
-                (None, Some(e))
+        // Start DHT bootstrap in background before the blocking tracker query.
+        // A private torrent is not announced to the DHT (BEP 27)
+        let (dht, dht_error) = if self.private {
+            (None, None)
+        } else {
+            match Dht::new() {
+                Ok(dht) => (Some(Arc::new(dht)), None),
+                Err(e) => {
+                    warn!("DHT unavailable: {}", e);
+                    (None, Some(e))
+                }
             }
         };
 
@@ -491,7 +514,9 @@ impl Torrent {
         let mut all_peers = if tracker_peers.len() >= ENOUGH_TRACKER_PEERS {
             tracker_peers
         } else {
-            println!("Searching for peers via DHT...");
+            if !self.private {
+                println!("Searching for peers via DHT...");
+            }
             dht::merge_dht_peers(tracker_peers, dht.as_deref(), &self.info_hash)
         };
 
@@ -510,7 +535,11 @@ impl Torrent {
         if all_peers.is_empty() {
             // Say why each source came up empty, not only that both did
             let trackers = tracker_error.map_or_else(|| "no peers".to_string(), |e| e.to_string());
-            let dht_reason = dht_error.map_or_else(|| "no peers".to_string(), |e| e.to_string());
+            let dht_reason = if self.private {
+                "disabled for private torrents".to_string()
+            } else {
+                dht_error.map_or_else(|| "no peers".to_string(), |e| e.to_string())
+            };
             return Err(anyhow!(
                 "no peers found (trackers: {}; DHT: {})",
                 trackers,
