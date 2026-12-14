@@ -6,7 +6,6 @@ edition = "2024"
 rust-version = "1.87"
 
 description = "A command-line BitTorrent client, written in Rust."
-homepage = "https://github.com/thomasdidion/xerus"
 repository = "https://github.com/thomasdidion/xerus"
 
 keywords = ["torrent", "bittorrent", "p2p"]

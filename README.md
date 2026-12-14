@@ -17,9 +17,12 @@ Arguments:
   <TORRENT>  Path to torrent file or magnet link
 
 Options:
-  -o, --output <OUTPUT>  Output filename (defaults to name from torrent)
-  -h, --help             Print help
-  -V, --version          Print version
+  -o, --output <OUTPUT>      Output filename (defaults to name from torrent)
+      --files <PATTERN>      Download only matching files (e.g. 0,2-4 or *.iso)
+      --list-files           List torrent files and exit
+      --allow-local-network  Allow local-network trackers and peers
+  -h, --help                 Print help
+  -V, --version              Print version
 ```
 
 ## Example

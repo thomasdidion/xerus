@@ -4,14 +4,17 @@
 //!
 //! ## Features
 //!
-//! - Core BitTorrent protocol implementation
-//! - Magnet link support (BEP 9, BEP 10)
-//! - Multitracker support
-//! - Multi-peer concurrent downloading
-//! - Piece verification with SHA-1 hashing
+//! - Core BitTorrent protocol (BEP 3) and compact peer lists (BEP 23)
+//! - Mainline DHT peer discovery (BEP 5)
+//! - Fast extension (BEP 6)
+//! - Magnet link support via extension protocol and metadata exchange (BEP 9, BEP 10)
+//! - Receive-only Peer Exchange (BEP 11)
+//! - Multitracker metadata and HTTP/UDP trackers (BEP 12, BEP 15)
+//! - HTTP web seeds from `url-list` and magnet `ws=` (BEP 19)
+//! - Private torrent enforcement (BEP 27)
+//! - Multi-peer concurrent downloading with SHA-1 piece verification
+//! - Resumable per-file `.part` downloads and selective file filtering
 //! - Progress tracking with visual progress bar
-//! - Selective download of the files of a multi-file torrent
-//! - Robust error handling and reconnection logic
 //!
 //! ## Usage
 //!
@@ -66,16 +69,15 @@ struct Args {
     #[arg(short = 'o', long)]
     output: Option<String>,
 
-    /// Only download the files matching this pattern: an index list (1,3,5-7)
-    /// or a name with * wildcards (*.iso)
+    /// Download only matching files (e.g. 0,2-4 or *.iso)
     #[arg(long = "files", value_name = "PATTERN")]
     files: Vec<String>,
 
-    /// List the files of the torrent and exit
+    /// List torrent files and exit
     #[arg(long)]
     list_files: bool,
 
-    /// Allow trackers and peers on a local network
+    /// Allow local-network trackers and peers
     #[arg(long)]
     allow_local_network: bool,
 }

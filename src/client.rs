@@ -271,8 +271,8 @@ impl Client {
     /// # Bitfield Format
     ///
     /// ```text
-    /// Byte 0: [piece 7, 6, 5, 4, 3, 2, 1, 0]
-    /// Byte 1: [piece 15, 14, 13, 12, 11, 10, 9, 8]
+    /// Byte 0 (MSB to LSB): [piece 0, 1, 2, 3, 4, 5, 6, 7]
+    /// Byte 1 (MSB to LSB): [piece 8, 9, 10, 11, 12, 13, 14, 15]
     /// ...
     /// ```
     pub fn has_piece(&self, index: u32) -> bool {

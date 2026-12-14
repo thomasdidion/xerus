@@ -13,12 +13,13 @@
 //!
 //! The Torrent struct coordinates the entire download process:
 //!
-//! 1. **Parse input** (torrent file or magnet link)
-//! 2. **Contact tracker** to discover peers
-//! 3. **Fetch metadata** from peers (magnet links only)
-//! 4. **Create worker threads** for each peer
+//! 1. **Parse input** (torrent file or magnet link) and validate admission caps
+//! 2. **Verify existing files** on disk so completed pieces are reused on resume
+//! 3. **Discover peers** via trackers, Mainline DHT, and PEX (unless private)
+//! 4. **Spawn workers** for peers and any HTTP web seeds (BEP 19)
 //! 5. **Distribute piece work** via channels
-//! 6. **Collect results** and assemble the final file
+//! 6. **Write verified pieces** directly into per-file `.part` files and atomically
+//!    rename each file once its last piece completes
 //!
 //! ## Multi-threading Architecture
 //!
@@ -100,8 +101,6 @@ const MAX_WORKERS: usize = 200;
 // headroom for peer sockets under default OS file-descriptor limits
 const MAX_OPEN_PART_FILES: usize = 64;
 
-/// Represents a BitTorrent torrent and manages the download process.
-///
 /// File entry for multi-file torrents.
 #[derive(Default, Clone, Debug)]
 pub struct FileInfo {
