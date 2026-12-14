@@ -51,7 +51,7 @@ use serde_bencode::value::Value;
 use serde_bytes::ByteBuf;
 use sha1::{Digest, Sha1};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -69,8 +69,13 @@ const PORT: u16 = 6881;
 const ENOUGH_TRACKER_PEERS: usize = 30;
 // Pieces remaining when the endgame starts
 const ENDGAME_PIECES: usize = 5;
-// Window the download loop waits on the piece channel before checking progress
+// How often the download loop redraws the progress bar and tends the swarm;
+// the stall checks ride the tick but only run once per STALL_WINDOW
+const TICK: Duration = Duration::from_secs(1);
+// Window the download loop waits for a piece before checking progress
 const STALL_WINDOW: Duration = Duration::from_secs(60);
+// Span the smoothed transfer rate is averaged over
+const RATE_WINDOW: Duration = Duration::from_secs(5);
 // Consecutive empty 60s windows tolerated before aborting a download
 const MAX_CONSECUTIVE_STALLS: u32 = 3;
 // Consecutive 60s windows with no completed piece before a download is given up
@@ -370,6 +375,48 @@ impl Drop for StopWorkers<'_> {
     }
 }
 
+/// Clears the progress bar when dropped, so every way out of the download
+/// leaves the terminal clean.
+struct FinishBar<'bar>(&'bar ProgressBar);
+
+impl Drop for FinishBar<'_> {
+    fn drop(&mut self) {
+        self.0.finish_and_clear();
+    }
+}
+
+/// Format a transfer rate as `B/s`, `KiB/s` or `MiB/s`.
+///
+/// # Arguments
+///
+/// * `bytes_per_sec` - Smoothed bytes received per second.
+fn format_rate(bytes_per_sec: f64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    if bytes_per_sec >= MIB {
+        format!("{:.1} MiB/s", bytes_per_sec / MIB)
+    } else if bytes_per_sec >= KIB {
+        format!("{:.1} KiB/s", bytes_per_sec / KIB)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
+    }
+}
+
+/// Format a duration in seconds as `42s`, `3m12s` or `1h05m`.
+///
+/// # Arguments
+///
+/// * `secs` - Seconds left to download.
+fn format_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
 /// One selected file the download writes to, and its `.part` beside it.
 struct FileSlot {
     /// Path the file is published at once every piece verified
@@ -605,6 +652,14 @@ fn write_and_publish_piece(
 
     Ok(())
 }
+
+/// Event delivered to the download loop on each iteration.
+enum LoopEvent {
+    Piece(PieceResult),
+    Tick,
+    Closed,
+}
+
 /// Single file entry in multi-file torrent.
 #[derive(Deserialize)]
 struct BencodeFile {
@@ -1179,7 +1234,7 @@ impl Torrent {
             return Ok(());
         }
 
-        let resumed = self.verify_existing_slots(&mut slots, &wanted, &state)?;
+        let resumed = self.verify_existing_slots(&mut slots, &wanted, wanted_count, &state)?;
         if resumed > 0 {
             info!("Resuming download: {} pieces already verified", resumed);
         }
@@ -1293,7 +1348,7 @@ impl Torrent {
         );
         // Web seeds pull their pieces from the same queue. They are not joined
         // either: the finished flag sends them home
-        let _web_seed_workers = self.spawn_web_seeds(&work_chan, &result_chan, &state);
+        let web_seed_workers = self.spawn_web_seeds(&work_chan, &result_chan, &state);
         // Peers carrying a worker, so a refill only starts workers for new ones
         let mut known_peers: HashSet<(Ipv4Addr, u16)> = self
             .peers
@@ -1310,20 +1365,26 @@ impl Torrent {
         pb.set_style(
             ProgressStyle::default_bar()
                 .template(
-                    "{spinner:.green} {bytes}/{total_bytes} [{bar:40.cyan/blue}] {percent}% {msg}",
+                    "{spinner:.green} {bytes}/{total_bytes} [{bar:35.cyan/blue}] {percent}% {msg}",
                 )
                 .expect("Failed to set progress style")
                 .progress_chars("#>-"),
         );
+        // Cleared whichever way this download returns
+        let _finish_bar = FinishBar(&pb);
 
-        // On resume, start the progress bar at the bytes already verified
+        // On resume, start the progress bar at the bytes already verified. The
+        // bar is set rather than incremented, and its own ETA is dropped: it
+        // steps once per piece, and on a resumed download it would jump
         let mut resumed_bytes: u64 = 0;
         for (index, flag) in wanted.iter().enumerate() {
             if *flag && state.is_completed(index as u32) {
                 resumed_bytes += u64::from(self.get_piece_length(index as u32)?);
             }
         }
-        pb.inc(resumed_bytes);
+        pb.set_position(resumed_bytes);
+        pb.reset_eta();
+        pb.set_message("starting...");
 
         // Build torrent
         let mut nb_pieces_downloaded = resumed;
@@ -1334,56 +1395,14 @@ impl Torrent {
         let mut consecutive_stalls: u32 = 0;
         // Windows in a row without a completed piece, the other way a download stalls
         let mut piece_stalls: u32 = 0;
+        // The 1-second tick, and when the last 60-second stall window began
+        let ticker = crossbeam_channel::tick(TICK);
+        let mut last_window = Instant::now();
+        // Received bytes over the last seconds: a rate that neither steps once
+        // per piece nor spikes after a resume
+        let mut rate_samples: VecDeque<(Instant, u64)> =
+            VecDeque::from([(Instant::now(), state.received_bytes.load(Ordering::Relaxed))]);
         while nb_pieces_downloaded < wanted_count {
-            // Peers a peer advertised through PEX join the swarm here,
-            // filtered through the local-network guard and deduplicated
-            // against the peers already carrying a worker
-            let pex_peers: Vec<Peer> = state
-                .take_pex_peers()
-                .into_iter()
-                .filter(|peer| is_allowed_peer(peer.ip, peer.port, self.allow_local_network))
-                .collect();
-            if !pex_peers.is_empty() {
-                let added = self.refill_workers(
-                    pex_peers,
-                    &mut known_peers,
-                    &mut workers,
-                    &work_chan,
-                    &result_chan,
-                    &state,
-                );
-                if added > 0 {
-                    info!("{} new peer(s) from PEX", added);
-                }
-            }
-
-            // Keep the swarm topped up. The lookup takes seconds, and piece
-            // results would pile up in memory if this loop waited for it
-            if let Some(lookup) = &peer_lookup {
-                match lookup.try_recv() {
-                    Ok(candidates) => {
-                        peer_lookup = None;
-                        let added = self.refill_workers(
-                            candidates,
-                            &mut known_peers,
-                            &mut workers,
-                            &work_chan,
-                            &result_chan,
-                            &state,
-                        );
-                        if added > 0 {
-                            info!("{} new peer(s) from DHT", added);
-                        }
-                    }
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => peer_lookup = None,
-                }
-            } else if last_peer_lookup.elapsed() >= PEER_REFILL_INTERVAL {
-                last_peer_lookup = Instant::now();
-                if Self::has_worker_room(&mut workers) {
-                    peer_lookup = self.spawn_peer_lookup();
-                }
-            }
             // Activate endgame when few pieces remain
             let remaining = wanted_count - nb_pieces_downloaded;
             if remaining <= ENDGAME_PIECES && !state.endgame.load(Ordering::Relaxed) {
@@ -1395,94 +1414,209 @@ impl Torrent {
                 self.requeue_missing(&wanted, &state, &work_chan.0);
             }
 
-            // Say how many pieces are left: the bar rounds to 100% long before
-            // the last piece lands
-            pb.set_message(format!("{} pieces left", remaining));
-
-            // Receive a piece from result channel with timeout
-            let piece_result: PieceResult = match result_chan.1.recv_timeout(STALL_WINDOW) {
-                Ok(piece_result) => {
+            // Wait for either a finished piece or the 1-second tick. The tick is
+            // not the 60-second stall window: redrawing the bar and tending the
+            // swarm can never count as a stall
+            let event = crossbeam_channel::select! {
+                recv(result_chan.1) -> received => match received {
+                    Ok(piece) => LoopEvent::Piece(piece),
+                    Err(_) => LoopEvent::Closed,
+                },
+                recv(ticker) -> _ => LoopEvent::Tick,
+            };
+            let piece_result = match event {
+                LoopEvent::Piece(piece_result) => {
+                    // A piece landed: whatever was stalling is moving again
                     consecutive_stalls = 0;
                     piece_stalls = 0;
+                    last_window = Instant::now();
                     piece_result
                 }
-                Err(_) => {
-                    // Two ways to give up: nothing arriving at all, or data
-                    // arriving that never completes a piece
-                    piece_stalls += 1;
-                    if piece_stalls >= MAX_PIECE_STALLS {
-                        return Err(anyhow!(
-                            "download stalled: no piece completed in {}s ({} of {} done); {}",
-                            MAX_PIECE_STALLS as u64 * STALL_WINDOW.as_secs(),
-                            nb_pieces_downloaded,
-                            wanted_count,
-                            resume_hint()
-                        ));
-                    }
-
-                    let received = state.received_bytes.load(Ordering::Relaxed);
-                    if received > bytes_at_last_window {
-                        // Data is still arriving, just slower than a piece per window
-                        info!(
-                            "No piece completed in {}s, but {} bytes arrived: continuing",
-                            STALL_WINDOW.as_secs(),
-                            received - bytes_at_last_window
-                        );
-                        bytes_at_last_window = received;
-                        consecutive_stalls = 0;
-                        // Hand the missing pieces out again: a piece no live peer
-                        // has will otherwise be retried by the same peers forever
-                        self.requeue_missing(&wanted, &state, &work_chan.0);
-                        continue;
-                    }
-                    // The peers in hand may be spent: ask the swarm for
-                    // others before the session gives up on it. A second
-                    // lookup would cancel one already running, and with no
-                    // data arriving there is nothing to fall behind on
-                    let added = if peer_lookup.is_none() && Self::has_worker_room(&mut workers) {
-                        last_peer_lookup = Instant::now();
-                        let candidates =
-                            dht::merge_dht_peers(vec![], self.dht.as_deref(), &self.info_hash);
-                        self.refill_workers(
-                            candidates,
+                LoopEvent::Tick => {
+                    // Peers a peer advertised through PEX join the swarm here,
+                    // filtered through the local-network guard and deduplicated
+                    // against the peers already carrying a worker
+                    let pex_peers: Vec<Peer> = state
+                        .take_pex_peers()
+                        .into_iter()
+                        .filter(|peer| {
+                            is_allowed_peer(peer.ip, peer.port, self.allow_local_network)
+                        })
+                        .collect();
+                    if !pex_peers.is_empty() {
+                        let added = self.refill_workers(
+                            pex_peers,
                             &mut known_peers,
                             &mut workers,
                             &work_chan,
                             &result_chan,
                             &state,
-                        )
-                    } else {
-                        0
-                    };
-                    if added > 0 {
-                        info!(
-                            "No data in {}s: {} new peer(s) from DHT",
-                            STALL_WINDOW.as_secs(),
-                            added
                         );
-                        self.requeue_missing(&wanted, &state, &work_chan.0);
+                        if added > 0 {
+                            info!("{} new peer(s) from PEX", added);
+                        }
                     }
-                    consecutive_stalls += 1;
-                    warn!(
-                        "No data received in {}s (stall {}/{})",
-                        STALL_WINDOW.as_secs(),
-                        consecutive_stalls,
-                        MAX_CONSECUTIVE_STALLS
-                    );
-                    if consecutive_stalls >= MAX_CONSECUTIVE_STALLS {
-                        return Err(anyhow!(
-                            "download stalled: no data received in {}s ({} of {} done); {}",
-                            MAX_CONSECUTIVE_STALLS as u64 * STALL_WINDOW.as_secs(),
-                            nb_pieces_downloaded,
-                            wanted_count,
-                            resume_hint()
-                        ));
+
+                    // Keep the swarm topped up. The lookup takes seconds, and
+                    // piece results would pile up in memory if this loop waited
+                    // for it
+                    if let Some(lookup) = &peer_lookup {
+                        match lookup.try_recv() {
+                            Ok(candidates) => {
+                                peer_lookup = None;
+                                let added = self.refill_workers(
+                                    candidates,
+                                    &mut known_peers,
+                                    &mut workers,
+                                    &work_chan,
+                                    &result_chan,
+                                    &state,
+                                );
+                                if added > 0 {
+                                    info!("{} new peer(s) from DHT", added);
+                                }
+                            }
+                            Err(TryRecvError::Empty) => {}
+                            Err(TryRecvError::Disconnected) => peer_lookup = None,
+                        }
+                    } else if last_peer_lookup.elapsed() >= PEER_REFILL_INTERVAL {
+                        last_peer_lookup = Instant::now();
+                        if Self::has_worker_room(&mut workers) {
+                            peer_lookup = self.spawn_peer_lookup();
+                        }
                     }
-                    // Nothing arrived: hand the missing pieces out again so
-                    // several peers work on each one before giving up
-                    self.requeue_missing(&wanted, &state, &work_chan.0);
-                    // Keep the session alive through a transient gap
+
+                    // Redraw the bar once a second: bytes and pieces step per
+                    // piece, the rate and ETA are averaged over the last seconds
+                    let received = state.received_bytes.load(Ordering::Relaxed);
+                    let now = Instant::now();
+                    rate_samples.push_back((now, received));
+                    while rate_samples.len() > 2
+                        && now.duration_since(rate_samples[0].0) > RATE_WINDOW
+                    {
+                        rate_samples.pop_front();
+                    }
+                    let span = now.duration_since(rate_samples[0].0).as_secs_f64();
+                    let rate = if span > 0.0 {
+                        received.saturating_sub(rate_samples[0].1) as f64 / span
+                    } else {
+                        0.0
+                    };
+                    let remaining_bytes = wanted_bytes.saturating_sub(pb.position());
+                    let eta = if rate >= 1.0 {
+                        format_eta((remaining_bytes as f64 / rate).ceil() as u64)
+                    } else {
+                        "--".to_string()
+                    };
+                    let live = workers
+                        .iter()
+                        .chain(web_seed_workers.iter())
+                        .filter(|handle| !handle.is_finished())
+                        .count();
+                    pb.set_message(format!(
+                        "{} · ETA {} · {} peers · {} pieces left",
+                        format_rate(rate),
+                        eta,
+                        live,
+                        remaining
+                    ));
+
+                    // The 60-second window, checked on a tick that is due for it
+                    if last_window.elapsed() >= STALL_WINDOW {
+                        // Reset first: every branch below is one window's verdict
+                        last_window = Instant::now();
+                        // Two ways to give up: nothing arriving at all, or data
+                        // arriving that never completes a piece
+                        piece_stalls += 1;
+                        if piece_stalls >= MAX_PIECE_STALLS {
+                            return Err(anyhow!(
+                                "download stalled: no piece completed in {}s ({} of {} done); {}",
+                                u64::from(MAX_PIECE_STALLS) * STALL_WINDOW.as_secs(),
+                                nb_pieces_downloaded,
+                                wanted_count,
+                                resume_hint()
+                            ));
+                        }
+
+                        if received > bytes_at_last_window {
+                            // Data is still arriving, just slower than a piece per window
+                            info!(
+                                "No piece completed in {}s, but {} bytes arrived: continuing",
+                                STALL_WINDOW.as_secs(),
+                                received - bytes_at_last_window
+                            );
+                            bytes_at_last_window = received;
+                            consecutive_stalls = 0;
+                            // Hand the missing pieces out again: a piece no live
+                            // peer has will otherwise be retried by the same
+                            // peers forever
+                            self.requeue_missing(&wanted, &state, &work_chan.0);
+                        } else {
+                            // The peers in hand may be spent: ask the swarm for
+                            // others before the session gives up on it. A second
+                            // lookup would cancel one already running, and with
+                            // no data arriving there is nothing to fall behind on
+                            let added =
+                                if peer_lookup.is_none() && Self::has_worker_room(&mut workers) {
+                                    last_peer_lookup = Instant::now();
+                                    let candidates = dht::merge_dht_peers(
+                                        vec![],
+                                        self.dht.as_deref(),
+                                        &self.info_hash,
+                                    );
+                                    self.refill_workers(
+                                        candidates,
+                                        &mut known_peers,
+                                        &mut workers,
+                                        &work_chan,
+                                        &result_chan,
+                                        &state,
+                                    )
+                                } else {
+                                    0
+                                };
+                            if added > 0 {
+                                info!(
+                                    "No data in {}s: {} new peer(s) from DHT",
+                                    STALL_WINDOW.as_secs(),
+                                    added
+                                );
+                                self.requeue_missing(&wanted, &state, &work_chan.0);
+                            }
+                            consecutive_stalls += 1;
+                            warn!(
+                                "No data received in {}s (stall {}/{})",
+                                STALL_WINDOW.as_secs(),
+                                consecutive_stalls,
+                                MAX_CONSECUTIVE_STALLS
+                            );
+                            if consecutive_stalls >= MAX_CONSECUTIVE_STALLS {
+                                return Err(anyhow!(
+                                    "download stalled: no data received in {}s ({} of {} done); {}",
+                                    u64::from(MAX_CONSECUTIVE_STALLS) * STALL_WINDOW.as_secs(),
+                                    nb_pieces_downloaded,
+                                    wanted_count,
+                                    resume_hint()
+                                ));
+                            }
+                            // Nothing arrived: hand the missing pieces out again
+                            // so several peers work on each one before giving up,
+                            // keeping the session alive through a transient gap
+                            self.requeue_missing(&wanted, &state, &work_chan.0);
+                        }
+                    }
+                    // Redrawn and tended: back to waiting for a piece
                     continue;
+                }
+                // Only this loop holds a sender, so a closed channel means the
+                // workers are all gone and no piece can arrive any more
+                LoopEvent::Closed => {
+                    return Err(anyhow!(
+                        "download stopped: piece channel closed ({} of {} done); {}",
+                        nb_pieces_downloaded,
+                        wanted_count,
+                        resume_hint()
+                    ));
                 }
             };
 
@@ -1523,6 +1657,7 @@ impl Torrent {
         &self,
         slots: &mut [FileSlot],
         wanted: &[bool],
+        wanted_count: usize,
         state: &DownloadState,
     ) -> Result<usize> {
         // A file already on disk at its full length may have been finished by
@@ -1541,6 +1676,16 @@ impl Torrent {
         // corrupt one is written again instead of being kept
         let mut corrupt: Vec<usize> = Vec::new();
         if on_disk.iter().any(|&present| present) {
+            let pb = ProgressBar::new(wanted_count as u64);
+            pb.set_style(
+                ProgressStyle::default_bar()
+                    .template("{spinner:.green} Verifying [{bar:40.cyan/blue}] {pos}/{len} pieces")
+                    .expect("Failed to set progress style")
+                    .progress_chars("#>-"),
+            );
+            // Cleared whichever way verification returns
+            let _finish_bar = FinishBar(&pb);
+
             let mut read_handles: Vec<Option<(File, u64)>> =
                 (0..slots.len()).map(|_| None).collect();
             let mut buffer = vec![0u8; self.piece_length as usize];
@@ -1550,6 +1695,7 @@ impl Torrent {
                 if !*flag {
                     continue;
                 }
+                pb.inc(1);
                 let piece = index as u32;
                 let piece_len = self.get_piece_length(piece)? as usize;
                 let start = self.get_piece_offset(piece);
